@@ -9,3 +9,13 @@ dependencies = [
     "django-environ>=0.14.0",
     "psycopg[binary]>=3.3.8",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-django>=4.14.0",
+    "ruff>=0.17.4",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
