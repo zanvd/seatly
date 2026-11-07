@@ -1,6 +1,5 @@
 dc = docker compose
-# One-off web container without db and redis, for tools that don't need them.
-tool = $(dc) run --rm --no-deps web
+ruff = uv run --locked ruff
 
 .DEFAULT_GOAL := up
 
@@ -28,10 +27,10 @@ test:
 
 .PHONY: lint
 lint:
-	$(tool) ruff check
-	$(tool) ruff format --check
+	$(ruff) check
+	$(ruff) format --check
 
 .PHONY: format
 format:
-	$(tool) ruff check --fix
-	$(tool) ruff format
+	$(ruff) check --fix
+	$(ruff) format
