@@ -50,3 +50,7 @@ format:
 .PHONY: typecheck
 typecheck: .env
 	$(mypy) .
+
+.PHONY: hooks
+hooks:
+	git config core.hooksPath .githooks

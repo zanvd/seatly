@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs the same lint and type checks as CI before every commit.
+# Enable with `make hooks`; skip once with `git commit --no-verify`.
+exec make lint typecheck
