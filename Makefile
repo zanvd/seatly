@@ -22,9 +22,20 @@ down:
 logs:
 	$(dc) logs --follow
 
+# make migr-gen ARGS="accounts --name add_x"
+.PHONY: migr-gen
+migr-gen:
+	$(dc) run --rm web python manage.py makemigrations $(ARGS)
+
+# make migr-run ARGS="accounts 0001"
+.PHONY: migr-run
+migr-run:
+	$(dc) run --rm web python manage.py migrate $(ARGS)
+
+# make test ARGS="accounts"
 .PHONY: test
 test:
-	$(dc) run --rm web pytest
+	$(dc) run --rm web pytest $(ARGS)
 
 .PHONY: lint
 lint:
