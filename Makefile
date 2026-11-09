@@ -1,4 +1,5 @@
 dc = docker compose
+mypy = uv run --locked mypy
 ruff = uv run --locked ruff
 
 .DEFAULT_GOAL := up
@@ -34,3 +35,7 @@ lint:
 format:
 	$(ruff) check --fix
 	$(ruff) format
+
+.PHONY: typecheck
+typecheck: .env
+	$(mypy) .
