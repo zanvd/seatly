@@ -26,6 +26,7 @@ default-groups = ["dev", "lint"]
 
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "config.settings_testing"
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120

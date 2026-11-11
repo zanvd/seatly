@@ -32,7 +32,7 @@ migr-gen:
 migr-run:
 	$(dc) run --rm web python manage.py migrate $(ARGS)
 
-# make test ARGS="accounts"
+# make test ARGS="tests/accounts"
 .PHONY: test
 test:
 	$(dc) run --rm web pytest $(ARGS)

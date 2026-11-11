@@ -3,7 +3,7 @@ from django.db import IntegrityError
 from django.test import Client
 from django.urls import reverse
 
-from ..models import User
+from accounts.models import User
 
 pytestmark = pytest.mark.django_db
 
