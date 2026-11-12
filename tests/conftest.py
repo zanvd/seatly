@@ -6,6 +6,9 @@ from django.db.models import Q
 from accounts.models import User
 from tests.factories import MakeUser
 
+# Before any test module imports it: by default pytest rewrites asserts only in test modules and conftest.py.
+pytest.register_assert_rewrite('tests.helpers')
+
 
 @pytest.fixture
 def make_user(db: None, django_user_model: type[User]) -> MakeUser:

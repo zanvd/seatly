@@ -1,43 +1,15 @@
-from collections.abc import Callable
 from datetime import timedelta
-from typing import Any
 
 import pytest
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.utils import timezone
-from psycopg.errors import CheckViolation, UniqueViolation
+from pytest_django import DjangoAssertNumQueries
 
-from events.models import Event
+from events.models import Event, Reservation
 from events.models.event import SLUG_SAVE_ATTEMPTS
-from tests.factories import MakeUser
-
-type MakeEvent = Callable[..., Event]
-
-
-@pytest.fixture
-def make_event(make_user: MakeUser) -> MakeEvent:
-    """Create a valid event; keyword arguments override the defaults."""
-    organizer = make_user()
-
-    def make(**fields: Any) -> Event:
-        starts_at = fields.pop('starts_at', timezone.now() + timedelta(days=1))
-        defaults: dict[str, Any] = {
-            'organizer': organizer,
-            'title': 'Event Title',
-            'venue': 'Event venue',
-            'capacity': 100,
-            'ends_at': starts_at + timedelta(hours=2),
-        }
-        return Event.objects.create(starts_at=starts_at, **(defaults | fields))
-
-    return make
-
-
-def violated_constraint(exc_info: pytest.ExceptionInfo[IntegrityError]) -> str | None:
-    cause = exc_info.value.__cause__
-    assert isinstance(cause, CheckViolation)
-    return cause.diag.constraint_name
+from tests.factories import MakeEvent, MakeReservation, MakeUser
+from tests.helpers import violated_constraint
 
 
 @pytest.mark.parametrize('duration', [timedelta(0), timedelta(hours=-1)], ids=['ends-at-start', 'ends-at-before-start'])
@@ -140,9 +112,7 @@ def test_slug_gives_up_after_max_attempts(make_event: MakeEvent, monkeypatch: py
     monkeypatch.setattr(Event, '_free_slug', always_taken)
     with pytest.raises(IntegrityError) as exc_info:
         make_event(title='Taken')
-    cause = exc_info.value.__cause__
-    assert isinstance(cause, UniqueViolation)
-    assert cause.diag.constraint_name == 'event_slug_unique'
+    assert violated_constraint(exc_info) == 'event_slug_unique'
     assert len(picks) == SLUG_SAVE_ATTEMPTS
     assert Event.objects.count() == 1
 
@@ -217,3 +187,61 @@ def test_upcoming_breaks_start_time_ties_by_pk(make_event: MakeEvent) -> None:
     for event in reversed(events):
         event.save()
     assert [e.pk for e in Event.objects.upcoming()] == [e.pk for e in events]
+
+
+def seats_left(event: Event) -> int:
+    return Event.objects.with_seats_left().get(pk=event.pk).seats_left
+
+
+@pytest.mark.parametrize('status', [Reservation.Status.HELD, Reservation.Status.CONFIRMED])
+def test_held_and_confirmed_reservations_take_a_seat(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+) -> None:
+    e = make_event(capacity=5)
+    make_reservation(event=e, status=status)
+    assert seats_left(e) == 4
+
+
+def test_held_reservation_past_its_expiry_still_takes_a_seat(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    e = make_event(capacity=5)
+    make_reservation(event=e, expires_at=timezone.now() - timedelta(minutes=1))
+    assert seats_left(e) == 4
+
+
+@pytest.mark.parametrize('status', [Reservation.Status.CANCELLED, Reservation.Status.EXPIRED])
+def test_cancelled_and_expired_reservations_do_not_count_against_capacity(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+) -> None:
+    e = make_event(capacity=5)
+    make_reservation(event=e, status=status)
+    assert seats_left(e) == 5
+
+
+def test_seats_left_is_counted_per_event_in_one_query(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    django_assert_num_queries: DjangoAssertNumQueries,
+) -> None:
+    full, partial, empty = [make_event(capacity=2) for _ in range(3)]
+    for e in [full, full, partial]:
+        make_reservation(event=e)
+    with django_assert_num_queries(1):
+        seats = {e.pk: e.seats_left for e in Event.objects.with_seats_left()}
+    # empty has no reservations, so its subquery finds no row: this checks the Coalesce.
+    assert seats == {full.pk: 0, partial.pk: 1, empty.pk: 2}
+
+
+def test_seats_left_is_never_negative(make_event: MakeEvent, make_reservation: MakeReservation) -> None:
+    e = make_event(capacity=2)
+    make_reservation(event=e)
+    make_reservation(event=e)
+    # Lowering capacity below the active reservations overbooks the event.
+    Event.objects.filter(pk=e.pk).update(capacity=1)
+    assert seats_left(e) == 0

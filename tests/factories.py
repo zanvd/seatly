@@ -1,6 +1,12 @@
+from collections.abc import Callable
 from typing import Protocol
 
 from accounts.models import User
+from events.models import Event, Reservation, WaitlistEntry
+
+type MakeEvent = Callable[..., Event]
+type MakeReservation = Callable[..., Reservation]
+type MakeWaitlistEntry = Callable[..., WaitlistEntry]
 
 
 class MakeUser(Protocol):

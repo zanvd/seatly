@@ -1,12 +1,16 @@
 from collections.abc import Collection
-from typing import Any, Final, Self
+from typing import Any, Final, Self, TypedDict, cast
 
 from django.conf import settings
 from django.db import IntegrityError, models, transaction
-from django.db.models import F, Q
+from django.db.models import Count, F, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 from django.utils.text import slugify
+from django_stubs_ext import WithAnnotations
 from psycopg.errors import UniqueViolation
+
+from .reservation import Reservation
 
 RESERVED_SLUGS: Final = frozenset({'new'})
 
@@ -16,17 +20,42 @@ SLUG_CONSTRAINT: Final = 'event_slug_unique'
 SLUG_SAVE_ATTEMPTS: Final = 5
 
 
+class SeatsLeft(TypedDict):
+    seats_left: int
+
+
 def _violates(exc: IntegrityError, constraint_name: str) -> bool:
     cause = exc.__cause__
     return isinstance(cause, UniqueViolation) and cause.diag.constraint_name == constraint_name
 
 
-class EventQuerySet(models.QuerySet['Event']):
+# Generic so that with_seats_left() can return the same queryset class with annotated rows.
+class EventQuerySet[M: Event = Event](models.QuerySet[M]):
     def published(self) -> Self:
         return self.filter(status=Event.Status.PUBLISHED)
 
     def upcoming(self) -> Self:
         return self.filter(starts_at__gt=timezone.now()).order_by('starts_at', 'pk')
+
+    def with_seats_left(self) -> EventQuerySet[WithAnnotations[Event, SeatsLeft]]:
+        """Annotate seats_left: capacity minus held and confirmed reservations, but never below 0.
+
+        A hold past its expires_at still takes a seat until the expiry job marks it expired.
+        """
+        # A correlated subquery rather than Count() over a join: it adds no GROUP BY to this query,
+        # so it doesn't inflate or clash with other annotations.
+        active = (
+            Reservation.objects.active()
+            .filter(event=OuterRef('pk'))
+            .order_by()
+            .values('event')
+            .annotate(n=Count('pk'))
+            .values('n')
+        )
+        # Coalesce is needed: Postgres' GREATEST ignores NULLs, so an event with no reservations
+        # would get 0 instead of its capacity.
+        annotated = self.annotate(seats_left=Greatest(F('capacity') - Coalesce(Subquery(active), 0), 0))
+        return cast('EventQuerySet[WithAnnotations[Event, SeatsLeft]]', annotated)
 
 
 class Event(models.Model):
