@@ -1,27 +1,56 @@
+{% load static %}
 <!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}Seatly{% endblock %}</title>
+    <link rel="stylesheet" href="{% static 'css/seatly.css' %}">
 </head>
 <body>
-<header>
-    <nav>
-        <a href="/">Seatly</a>
-        {% if user.is_authenticated %}
-        <span>{{ user.username }}</span>
-        <form method="post" action="{% url 'accounts:logout' %}">
-            {% csrf_token %}
-            <button type="submit">Log out</button>
-        </form>
-        {% else %}
-        <a href="{% url 'accounts:login' %}{% if next %}?next={{ next|urlencode }}{% endif %}">Log in</a>
-        <a href="{% url 'accounts:signup' %}{% if next %}?next={{ next|urlencode }}{% endif %}">Sign up</a>
-        {% endif %}
+<a class="skip-link" href="#content">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav" aria-label="Main">
+        <a class="brand" href="/">Seatly</a>
+        {% comment %}
+        The event list, My reservations, New event and Dashboard pages come with their own tasks: switch each link to
+        {% url %} once its view exists. is_organizer comes from the accounts.context_processors.roles context processor.
+        {% endcomment %}
+        <ul class="nav-links">
+            <li><a href="/">Events</a></li>
+            {% if user.is_authenticated %}
+            <li><a href="/me/reservations/">My reservations</a></li>
+            {% if is_organizer %}
+            <li><a href="/events/new/">New event</a></li>
+            <li><a href="/dashboard/">Dashboard</a></li>
+            {% endif %}
+            {% if user.is_staff %}
+            <li><a href="{% url 'admin:index' %}">Admin</a></li>
+            {% endif %}
+            {% endif %}
+        </ul>
+        <div class="nav-account">
+            {% if user.is_authenticated %}
+            <span>{{ user.username }}</span>
+            <form method="post" action="{% url 'accounts:logout' %}">
+                {% csrf_token %}
+                <button type="submit">Log out</button>
+            </form>
+            {% else %}
+            <a href="{% url 'accounts:login' %}{% if next %}?next={{ next|urlencode }}{% endif %}">Log in</a>
+            <a class="button" href="{% url 'accounts:signup' %}{% if next %}?next={{ next|urlencode }}{% endif %}">Sign up</a>
+            {% endif %}
+        </div>
     </nav>
 </header>
-<main>
+<main id="content">
+    {% if messages %}
+    <div class="messages">
+        {% for message in messages %}
+        <div class="message message-{{ message.level_tag }}" role="{% if message.level_tag == 'error' %}alert{% else %}status{% endif %}">{{ message }}</div>
+        {% endfor %}
+    </div>
+    {% endif %}
     {% block content %}{% endblock %}
 </main>
 </body>

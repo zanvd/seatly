@@ -1,0 +1,276 @@
+/* Seatly: one small stylesheet for every page. Plain CSS, no framework. */
+
+:root {
+    /* Brand palette */
+    --ink: #1F1B4D;
+    --seat: #3D3889;
+    --accent: #FFB547;
+
+    --accent-hover: #F5A02A;
+    --paper: #FFFFFF;
+    --surface: #F4F3FA;
+    --line: #CFCDE3;
+    --field-border: #7E7BA3; /* 4:1 on paper; a field's border must reach 3:1 (WCAG 1.4.11) */
+    --muted: #57547A;
+
+    --success: #1D6B3A;
+    --success-bg: #E6F4EA;
+    --warning: #8A5300;
+    --warning-bg: #FFF4DE;
+    --error: #A3242A;
+    --error-bg: #FDECEC;
+    --info: var(--seat);
+    --info-bg: #ECEBF7;
+
+    --radius: 6px;
+    --gutter: 1rem;
+    --measure: 60rem;
+
+    color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 1rem;
+    line-height: 1.5;
+    /* Not break-word: anywhere also lets a long URL or username shrink a grid or flex item, so it can't push the page
+       wider than a phone screen. */
+    overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3 {
+    line-height: 1.2;
+}
+
+a {
+    color: var(--seat);
+}
+
+img,
+svg {
+    max-width: 100%;
+    height: auto;
+}
+
+:focus-visible {
+    outline: 3px solid var(--seat);
+    outline-offset: 2px;
+}
+
+.skip-link {
+    position: absolute;
+    left: var(--gutter);
+    top: -3rem;
+    z-index: 1;
+    padding: 0.5rem 1rem;
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: var(--ink);
+    font-weight: 600;
+}
+
+.skip-link:focus {
+    top: 0.5rem;
+}
+
+/* Header and navigation */
+
+.site-header {
+    background: var(--ink);
+    color: var(--paper);
+}
+
+.site-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.5rem;
+    max-width: var(--measure);
+    margin: 0 auto;
+    padding: 0.75rem var(--gutter);
+}
+
+.site-header a {
+    color: var(--paper);
+    text-decoration: none;
+}
+
+.site-header a:not(.button):hover {
+    text-decoration: underline;
+}
+
+.site-header :focus-visible {
+    outline-color: var(--accent);
+}
+
+.brand {
+    font-size: 1.25rem;
+    font-weight: 700;
+}
+
+.nav-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.nav-account {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    min-width: 0;
+    margin-left: auto;
+}
+
+.nav-account span {
+    max-width: 12rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--line);
+}
+
+.nav-account form {
+    margin: 0;
+}
+
+.site-header .button {
+    color: var(--ink);
+}
+
+.site-header button {
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--paper);
+}
+
+.site-header button:hover {
+    border-color: var(--line);
+    background: var(--seat);
+}
+
+/* Content */
+
+main {
+    max-width: var(--measure);
+    margin: 0 auto;
+    padding: 1.5rem var(--gutter) 3rem;
+}
+
+/* Flash messages */
+
+.messages {
+    display: grid;
+    gap: 0.5rem;
+    margin-bottom: 1.5rem;
+}
+
+.message {
+    padding: 0.75rem 1rem;
+    border-left: 4px solid var(--info);
+    border-radius: var(--radius);
+    background: var(--info-bg);
+}
+
+.message-success {
+    border-color: var(--success);
+    background: var(--success-bg);
+}
+
+.message-warning {
+    border-color: var(--warning);
+    background: var(--warning-bg);
+}
+
+.message-error {
+    border-color: var(--error);
+    background: var(--error-bg);
+}
+
+/* Buttons: primary by default. */
+
+button,
+.button {
+    display: inline-block;
+    padding: 0.5rem 1rem;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: var(--ink);
+    font: inherit;
+    font-weight: 600;
+    line-height: 1.5;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+button:hover,
+.button:hover {
+    border-color: var(--accent-hover);
+    background: var(--accent-hover);
+    text-decoration: none;
+}
+
+/* Forms, including the markup Django renders for {{ form }} */
+
+form > div {
+    margin-bottom: 1rem;
+}
+
+label {
+    display: block;
+    margin-bottom: 0.25rem;
+    font-weight: 600;
+}
+
+input,
+select,
+textarea {
+    width: 100%;
+    max-width: 30rem;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--field-border);
+    border-radius: var(--radius);
+    background: var(--paper);
+    color: var(--ink);
+    font: inherit;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+    width: auto;
+}
+
+.helptext {
+    margin-top: 0.25rem;
+    color: var(--muted);
+    font-size: 0.875rem;
+}
+
+.helptext ul {
+    margin: 0;
+    padding-left: 1.25rem;
+}
+
+.errorlist {
+    margin: 0 0 0.25rem;
+    padding: 0;
+    list-style: none;
+    color: var(--error);
+    font-weight: 600;
+}
