@@ -1,9 +1,12 @@
 from itertools import count
 
 import pytest
+from django.contrib.auth.models import Group
 from django.db.models import Q
+from pytest_django import Settings
 
 from accounts.models import User
+from accounts.roles import ORGANIZERS_GROUP
 from tests.factories import MakeUser
 
 # Before any test module imports it: by default pytest rewrites asserts only in test modules and conftest.py.
@@ -37,3 +40,34 @@ def make_user(db: None, django_user_model: type[User]) -> MakeUser:
         )
 
     return make
+
+
+@pytest.fixture
+def make_organizer(make_user: MakeUser) -> MakeUser:
+    """Create a user, as make_user does, in the organizers group."""
+
+    def make(
+        *,
+        username: str | None = None,
+        email: str | None = None,
+        password: str | None = None,
+    ) -> User:
+        user = make_user(username=username, email=email, password=password)
+        # Not get(): a flush that skips post_migrate (serialized_rollback, available_apps) leaves no group behind.
+        group, _ = Group.objects.get_or_create(name=ORGANIZERS_GROUP)
+        user.groups.add(group)
+        return user
+
+    return make
+
+
+@pytest.fixture
+def login_url(settings: Settings) -> str:
+    """Set LOGIN_URL to a known plain path and return it.
+
+    Tests can then assert the exact redirect, and it works with test URLconfs, which have no login view a view name
+    could resolve to.
+    """
+    url = '/login/'
+    settings.LOGIN_URL = url
+    return url
