@@ -5,19 +5,37 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}Seatly{% endblock %}</title>
+    {% comment %}
+    site.webmanifest hardcodes /static/brand/ for its icons: keep STATIC_URL and the brand folder name, or edit it.
+    {% endcomment %}
+    <link rel="icon" href="{% static 'brand/favicon.ico' %}" sizes="48x48">
+    <link rel="icon" href="{% static 'brand/favicon.svg' %}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="{% static 'brand/apple-touch-icon.png' %}">
+    <link rel="manifest" href="{% static 'brand/site.webmanifest' %}">
+    <meta name="theme-color" content="#1F1B4D">
+    {% comment %}
+    og_image_url comes from the config.context_processors.og_image context processor. It's missing when a page renders
+    without a request, such as the 500 page, and empty for a disallowed Host, so the tag is left out.
+    {% endcomment %}
+    {% if og_image_url %}
+    <meta property="og:image" content="{{ og_image_url }}">
+    {% endif %}
     <link rel="stylesheet" href="{% static 'css/seatly.css' %}">
 </head>
 <body>
 <a class="skip-link" href="#content">Skip to content</a>
 <header class="site-header">
     <nav class="site-nav" aria-label="Main">
-        <a class="brand" href="/">Seatly</a>
+        {# The header is ink, so the white-text wordmark; logo-wordmark.svg (ink text) is for light backgrounds. #}
+        <a class="brand" href="{% url 'events:event_list' %}">
+            <img src="{% static 'brand/logo-wordmark-dark.svg' %}" alt="Seatly" width="113" height="32">
+        </a>
         {% comment %}
-        The event list, My reservations, New event and Dashboard pages come with their own tasks: switch each link to
-        {% url %} once its view exists. is_organizer comes from the accounts.context_processors.roles context processor.
+        The My reservations, New event and Dashboard pages come with their own tasks: switch each link to {% url %}
+        once its view exists. is_organizer comes from the accounts.context_processors.roles context processor.
         {% endcomment %}
         <ul class="nav-links">
-            <li><a href="/">Events</a></li>
+            <li><a href="{% url 'events:event_list' %}">Events</a></li>
             {% if user.is_authenticated %}
             <li><a href="/me/reservations/">My reservations</a></li>
             {% if is_organizer %}

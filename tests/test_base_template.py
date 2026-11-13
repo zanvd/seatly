@@ -25,7 +25,10 @@ LOG_OUT = {'Log out': None}
 
 
 class NavItems(HTMLParser):
-    """Collect each link and button in the page's <nav>, as label -> href (None for a button)."""
+    """Collect each link and button in the page's <nav>, as label -> href (None for a button).
+
+    An image's alt text counts towards the label, as it does towards the link's accessible name.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -38,6 +41,8 @@ class NavItems(HTMLParser):
             self._in_nav = True
         elif self._in_nav and tag in ('a', 'button'):
             self._open = (tag, dict(attrs).get('href'), [])
+        elif self._open and tag == 'img':
+            self._open[2].append(dict(attrs).get('alt') or '')
 
     def handle_endtag(self, tag: str) -> None:
         if tag == 'nav':

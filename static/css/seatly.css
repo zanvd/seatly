@@ -114,9 +114,17 @@ svg {
     outline-color: var(--accent);
 }
 
+/* Styles the alt text too, should the wordmark fail to load. */
 .brand {
     font-size: 1.25rem;
     font-weight: 700;
+}
+
+/* Pins the wordmark at exactly 32px tall: the global img rule's height: auto overrides the height attribute. */
+.brand img {
+    display: block;
+    width: auto;
+    height: 32px;
 }
 
 .nav-links {
@@ -170,6 +178,22 @@ main {
     max-width: var(--measure);
     margin: 0 auto;
     padding: 1.5rem var(--gutter) 3rem;
+}
+
+/* Page header: a page's h1 and the line under it */
+
+.page-header {
+    margin-bottom: 1.5rem;
+}
+
+.page-header h1 {
+    margin-bottom: 0.25rem;
+}
+
+.tagline {
+    margin: 0;
+    color: var(--muted);
+    font-size: 1.125rem;
 }
 
 /* Flash messages */

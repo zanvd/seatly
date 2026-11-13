@@ -16,9 +16,14 @@ Including another URLconf
 """
 
 from django.contrib import admin
+from django.templatetags.static import static
 from django.urls import include, path
+from django.views.generic.base import RedirectView
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('auth/', include('accounts.urls')),
+    # Browsers request /favicon.ico at the root whatever the page links.
+    path('favicon.ico', RedirectView.as_view(url=static('brand/favicon.ico'))),
+    path('', include('events.urls')),
 ]
