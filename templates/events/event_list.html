@@ -3,9 +3,52 @@
 {% block title %}Events · Seatly{% endblock %}
 
 {% block content %}
-{# A placeholder until the event list task lists the events; keep this header. #}
 <header class="page-header">
     <h1>Events</h1>
     <p class="tagline">Grab a seat. We'll hold it.</p>
 </header>
+
+<form class="event-filters" method="get" action="{% url 'events:event_list' %}" role="search">
+    <div class="event-search">
+        <label for="{{ filter_form.q.id_for_label }}">{{ filter_form.q.label }}</label>
+        {{ filter_form.q.errors }}
+        {{ filter_form.q }}
+    </div>
+    <div class="checkbox">
+        {{ filter_form.has_seats }}
+        <label for="{{ filter_form.has_seats.id_for_label }}">{{ filter_form.has_seats.label }}</label>
+    </div>
+    <button type="submit">Search</button>
+</form>
+
+{% if events %}
+<ul class="event-list">
+    {% for event in events %}
+    <li class="event-card">
+        <h2>{{ event.title }}</h2>
+        <p class="event-meta">
+            <time datetime="{{ event.starts_at|date:'c' }}">{{ event.starts_at|date:'D j M Y, H:i' }}</time>
+            · {{ event.venue }}
+        </p>
+        <p class="event-seats">{{ event.seats_left }} of {{ event.capacity }} left</p>
+    </li>
+    {% endfor %}
+</ul>
+
+{% if is_paginated %}
+<nav class="pagination" aria-label="Pages">
+    {% if page_obj.has_previous %}
+    <a href="{% querystring page=page_obj.previous_page_number %}" rel="prev">Previous</a>
+    {% endif %}
+    <span>Page {{ page_obj.number }} of {{ paginator.num_pages }}</span>
+    {% if page_obj.has_next %}
+    <a href="{% querystring page=page_obj.next_page_number %}" rel="next">Next</a>
+    {% endif %}
+</nav>
+{% endif %}
+{% elif filter_form.has_changed %}
+<p>No upcoming events match your search.</p>
+{% else %}
+<p>No upcoming events yet.</p>
+{% endif %}
 {% endblock %}

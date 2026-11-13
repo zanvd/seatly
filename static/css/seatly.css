@@ -298,3 +298,80 @@ input[type="radio"] {
     color: var(--error);
     font-weight: 600;
 }
+
+/* A checkbox with its label beside it rather than above. */
+
+.checkbox {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.checkbox label {
+    margin: 0;
+    font-weight: normal;
+}
+
+/* Event list */
+
+.event-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem 1.5rem;
+    margin-bottom: 1.5rem;
+}
+
+.event-filters > div {
+    margin-bottom: 0;
+}
+
+.event-search {
+    flex: 1 1 16rem;
+}
+
+.event-filters .checkbox {
+    /* Lines the checkbox up with the search field and button beside it. */
+    min-height: 2.75rem;
+}
+
+.event-list {
+    display: grid;
+    gap: 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.event-card {
+    padding: 1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.event-card h2 {
+    margin: 0 0 0.25rem;
+    font-size: 1.25rem;
+}
+
+.event-card p {
+    margin: 0;
+}
+
+.event-meta {
+    color: var(--muted);
+}
+
+.event-seats {
+    margin-top: 0.5rem;
+    font-weight: 600;
+}
+
+.pagination {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.5rem;
+    margin-top: 1.5rem;
+}
