@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+
+{% block title %}Log in · Seatly{% endblock %}
+
+{% block content %}
+<h1>Log in</h1>
+<form method="post" action="{% url 'accounts:login' %}">
+    {% csrf_token %}
+    {{ form }}
+    <input type="hidden" name="next" value="{{ next }}">
+    <button type="submit">Log in</button>
+</form>
+<p>
+    New to Seatly? <a href="{% url 'accounts:signup' %}{% if next %}?next={{ next|urlencode }}{% endif %}">Sign up</a>
+</p>
+{% endblock %}
