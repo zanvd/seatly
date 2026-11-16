@@ -135,5 +135,5 @@ class Event(models.Model):
         return slug
 
 
-# What an organizer's form can show and set. Cancelling comes with its own task, and a cancelled event stays cancelled.
+# What an organizer's form can show and set. Cancelling is for cancel_event(), and a cancelled event stays cancelled.
 EDITABLE_STATUSES: Final = (Event.Status.DRAFT, Event.Status.PUBLISHED)

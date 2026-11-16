@@ -5,10 +5,7 @@
 {% block content %}
 <article class="event">
     {% include 'events/_event_details.html' %}
-    {% if can_edit %}
-    {# Not in _event_details.html, which caching will wrap: only the owner gets it. #}
-    <p><a href="{% url 'events:event_edit' event.slug %}">Edit event</a></p>
-    {% endif %}
     {% include 'events/_event_booking.html' %}
+    {% include 'events/_event_manage.html' %}
 </article>
 {% endblock %}

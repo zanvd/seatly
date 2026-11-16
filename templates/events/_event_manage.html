@@ -1,0 +1,16 @@
+{% if can_edit or can_publish or can_cancel %}
+<section class="event-manage" aria-label="Manage event">
+    {% if can_edit %}
+    <p><a href="{% url 'events:event_edit' event.slug %}">Edit event</a></p>
+    {% endif %}
+    {% if can_publish %}
+    <form method="post" action="{% url 'events:event_publish' event.slug %}">
+        {% csrf_token %}
+        <button type="submit">Publish</button>
+    </form>
+    {% endif %}
+    {% if can_cancel %}
+    <p><a href="{% url 'events:event_cancel' event.slug %}">Cancel event</a></p>
+    {% endif %}
+</section>
+{% endif %}

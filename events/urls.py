@@ -10,4 +10,6 @@ urlpatterns = [
     path('events/new/', views.EventCreateView.as_view(), name='event_create'),
     path('events/<slug:slug>/', views.EventDetailView.as_view(), name='event_detail'),
     path('events/<slug:slug>/edit/', views.EventUpdateView.as_view(), name='event_edit'),
+    path('events/<slug:slug>/publish/', views.EventPublishView.as_view(), name='event_publish'),
+    path('events/<slug:slug>/cancel/', views.EventCancelView.as_view(), name='event_cancel'),
 ]

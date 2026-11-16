@@ -1,7 +1,7 @@
 from typing import Any
 
 from django.contrib.auth.models import AnonymousUser
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.shortcuts import get_object_or_404
 
 from accounts.mixins import OrganizerRequiredMixin
@@ -17,15 +17,18 @@ def is_event_owner(user: User | AnonymousUser, event: Event) -> bool:
     return user.is_authenticated and event.organizer_id == user.pk
 
 
+def can_manage_event(user: User | AnonymousUser, event: Event) -> bool:
+    """Whether the user is the event's owner and still in the organizers group: whom EventOwnerRequiredMixin lets in."""
+    # Ownership first: it needs no query.
+    return is_event_owner(user, event) and is_organizer(user)
+
+
 def can_view_event(user: User | AnonymousUser, event: Event) -> bool:
     """Whether the user may see the event's page: anyone may, except that a draft is only for its owner.
 
     As with EventOwnerRequiredMixin, the owner must still be in the organizers group.
     """
-    if event.status != Event.Status.DRAFT:
-        return True
-    # Ownership first: it needs no query.
-    return is_event_owner(user, event) and is_organizer(user)
+    return event.status != Event.Status.DRAFT or can_manage_event(user, event)
 
 
 def can_edit_event(user: User | AnonymousUser, event: Event) -> bool:
@@ -33,9 +36,16 @@ def can_edit_event(user: User | AnonymousUser, event: Event) -> bool:
 
     It mirrors what EventUpdateView lets through, so the owner must still be in the organizers group.
     """
-    if event.status not in EDITABLE_STATUSES:
-        return False
-    return is_event_owner(user, event) and is_organizer(user)
+    return event.status in EDITABLE_STATUSES and can_manage_event(user, event)
+
+
+def own_or_not_draft(user: User | AnonymousUser) -> Q:
+    """The user's own events and anyone's but drafts, for an EventOwnerRequiredMixin view's get_event_queryset().
+
+    Someone else's draft is then a 404, as on its event page, so it can't be told from a missing slug. Their other
+    events are still a 403, from the access check.
+    """
+    return Q(organizer_id=user.pk) | ~Q(status=Event.Status.DRAFT)
 
 
 class EventOwnerRequiredMixin(OrganizerRequiredMixin):

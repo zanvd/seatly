@@ -406,17 +406,42 @@ input[type="radio"] {
     margin: 0;
 }
 
-.event-booking {
+/* The owner's actions, under the booking panel. Only an event that isn't cancelled has them, so it has a booking panel
+   too. The details span both rows, and the second row is the flexible one: an auto row would grow with tall details
+   and push the actions away from the booking panel. */
+@media (min-width: 48rem) {
+    .event:has(> .event-manage) {
+        grid-template-rows: auto 1fr;
+    }
+
+    .event:has(> .event-manage) > .event-details {
+        grid-row: span 2;
+    }
+}
+
+.event-booking,
+.event-manage {
     padding: 1rem;
     border: 1px solid var(--line);
     border-radius: var(--radius);
     background: var(--surface);
 }
 
-.event-booking > :first-child {
+.event-booking > :first-child,
+.event-manage > :first-child {
     margin-top: 0;
 }
 
-.event-booking > :last-child {
+.event-booking > :last-child,
+.event-manage > :last-child {
     margin-bottom: 0;
+}
+
+/* A confirmation page's button, with the way back beside it. */
+
+.confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1.5rem;
 }
