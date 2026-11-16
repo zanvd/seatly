@@ -56,6 +56,10 @@ def detail_url(event: Event) -> str:
     return reverse('events:event_detail', args=[event.slug])
 
 
+def edit_url(event: Event) -> str:
+    return reverse('events:event_edit', args=[event.slug])
+
+
 def page(client: Client, event: Event) -> str:
     response = client.get(detail_url(event))
     assert response.status_code == 200
@@ -615,3 +619,64 @@ def test_reservation_is_shown_rather_than_waitlist_spot(
 
     assertInHTML('<p>Your seat is confirmed.</p>', section)
     assert 'waitlist' not in section
+
+
+# The owner's link to the edit page: each test also opens the edit page, so the link can't drift from what it allows.
+
+
+@pytest.mark.parametrize('status', [PUBLISHED, Event.Status.DRAFT])
+def test_owner_gets_a_link_to_the_edit_page(client: Client, owner: User, event: Event, status: str) -> None:
+    event.status = status
+    event.save()
+    client.force_login(owner)
+
+    html = page(client, event)
+
+    assertInHTML(f'<a href="{edit_url(event)}">Edit event</a>', html)
+    assert client.get(edit_url(event)).status_code == 200
+
+
+@pytest.mark.parametrize('role', OTHER_ROLES)
+def test_edit_link_is_only_for_the_owner(
+    client: Client,
+    make_user: MakeUser,
+    make_organizer: MakeUser,
+    event: Event,
+    role: str,
+) -> None:
+    log_in_as(client, role, make_user, make_organizer)
+
+    html = page(client, event)
+
+    assert edit_url(event) not in html
+    # A visitor is sent to log in, and anyone else is refused.
+    assert client.get(edit_url(event)).status_code == (302 if role == 'visitor' else 403)
+
+
+def test_owner_no_longer_an_organizer_gets_no_edit_link(client: Client, owner: User, event: Event) -> None:
+    owner.groups.clear()
+    client.force_login(owner)
+
+    html = page(client, event)
+
+    assert edit_url(event) not in html
+    assert client.get(edit_url(event)).status_code == 403
+
+
+def test_owner_gets_no_edit_link_once_cancelled(client: Client, owner: User, cancelled: Event) -> None:
+    client.force_login(owner)
+
+    html = page(client, cancelled)
+
+    assert edit_url(cancelled) not in html
+    assert client.get(edit_url(cancelled)).status_code == 404
+
+
+def test_owner_page_asks_for_organizers_group_once(client: Client, owner: User, draft: Event) -> None:
+    # Showing the draft, the edit link and the header's organizer links all need it.
+    client.force_login(owner)
+
+    with CaptureQueriesContext(connection) as queries:
+        page(client, draft)
+
+    assert sum('"auth_group"' in query['sql'] for query in queries.captured_queries) == 1

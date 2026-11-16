@@ -133,3 +133,7 @@ class Event(models.Model):
             slug = f'{base}-{n}'
             n += 1
         return slug
+
+
+# What an organizer's form can show and set. Cancelling comes with its own task, and a cancelled event stays cancelled.
+EDITABLE_STATUSES: Final = (Event.Status.DRAFT, Event.Status.PUBLISHED)

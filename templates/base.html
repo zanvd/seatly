@@ -5,18 +5,11 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}Seatly{% endblock %}</title>
-    {% comment %}
-    site.webmanifest hardcodes /static/brand/ for its icons: keep STATIC_URL and the brand folder name, or edit it.
-    {% endcomment %}
     <link rel="icon" href="{% static 'brand/favicon.ico' %}" sizes="48x48">
     <link rel="icon" href="{% static 'brand/favicon.svg' %}" type="image/svg+xml">
     <link rel="apple-touch-icon" href="{% static 'brand/apple-touch-icon.png' %}">
     <link rel="manifest" href="{% static 'brand/site.webmanifest' %}">
     <meta name="theme-color" content="#1F1B4D">
-    {% comment %}
-    og_image_url comes from the config.context_processors.og_image context processor. It's missing when a page renders
-    without a request, such as the 500 page, and empty for a disallowed Host, so the tag is left out.
-    {% endcomment %}
     {% if og_image_url %}
     <meta property="og:image" content="{{ og_image_url }}">
     {% endif %}
@@ -30,16 +23,12 @@
         <a class="brand" href="{% url 'events:event_list' %}">
             <img src="{% static 'brand/logo-wordmark-dark.svg' %}" alt="Seatly" width="113" height="32">
         </a>
-        {% comment %}
-        The My reservations, New event and Dashboard pages come with their own tasks: switch each link to {% url %}
-        once its view exists. is_organizer comes from the accounts.context_processors.roles context processor.
-        {% endcomment %}
         <ul class="nav-links">
             <li><a href="{% url 'events:event_list' %}">Events</a></li>
             {% if user.is_authenticated %}
             <li><a href="/me/reservations/">My reservations</a></li>
             {% if is_organizer %}
-            <li><a href="/events/new/">New event</a></li>
+            <li><a href="{% url 'events:event_create' %}">New event</a></li>
             <li><a href="/dashboard/">Dashboard</a></li>
             {% endif %}
             {% if user.is_staff %}

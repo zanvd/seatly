@@ -9,6 +9,7 @@ from accounts.models import User
 from accounts.roles import is_organizer
 
 from .models import Event
+from .models.event import EDITABLE_STATUSES
 
 
 def is_event_owner(user: User | AnonymousUser, event: Event) -> bool:
@@ -24,6 +25,16 @@ def can_view_event(user: User | AnonymousUser, event: Event) -> bool:
     if event.status != Event.Status.DRAFT:
         return True
     # Ownership first: it needs no query.
+    return is_event_owner(user, event) and is_organizer(user)
+
+
+def can_edit_event(user: User | AnonymousUser, event: Event) -> bool:
+    """Whether the user may open the event's edit page: only its owner may, and not once it's cancelled.
+
+    It mirrors what EventUpdateView lets through, so the owner must still be in the organizers group.
+    """
+    if event.status not in EDITABLE_STATUSES:
+        return False
     return is_event_owner(user, event) and is_organizer(user)
 
 

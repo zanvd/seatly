@@ -4,6 +4,7 @@ import pytest
 from django.contrib.auth.models import AnonymousUser, Group
 from django.template import engines
 from django.test import RequestFactory
+from pytest_django import DjangoAssertNumQueries
 
 from accounts.models import User
 from accounts.roles import is_organizer
@@ -41,6 +42,27 @@ def test_superuser_outside_group_is_not_organizer(make_user: MakeUser) -> None:
     user.save()
 
     assert not is_organizer(user)
+
+
+def test_membership_is_asked_once_per_user_object(
+    make_organizer: MakeUser,
+    django_assert_num_queries: DjangoAssertNumQueries,
+) -> None:
+    user = make_organizer()
+
+    with django_assert_num_queries(1):
+        assert is_organizer(user)
+        assert is_organizer(user)
+
+
+def test_group_change_shows_once_the_user_is_fetched_again(make_organizer: MakeUser) -> None:
+    user = make_organizer()
+    assert is_organizer(user)
+
+    user.groups.clear()
+
+    assert is_organizer(user)
+    assert not is_organizer(User.objects.get(pk=user.pk))
 
 
 @pytest.mark.parametrize(('role', 'shown'), [('anonymous', False), ('attendee', False), ('organizer', True)])

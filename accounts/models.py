@@ -32,6 +32,9 @@ class User(AbstractUser):
 
     objects: ClassVar[UserManager] = UserManager()
 
+    # Where accounts.roles.is_organizer() keeps its answer; not a field.
+    _is_organizer: bool | None = None
+
     # Usernames and emails are stored lowercased, so plain unique checks ignore case.
     @classmethod
     def normalize_username(cls, username: Any) -> Any:

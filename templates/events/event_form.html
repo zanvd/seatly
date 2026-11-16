@@ -1,0 +1,15 @@
+{% extends 'base.html' %}
+
+{% block title %}{% if event %}Edit event{% else %}New event{% endif %} · Seatly{% endblock %}
+
+{% block content %}
+<h1>{% if event %}Edit event{% else %}New event{% endif %}</h1>
+{% if event %}
+<p><a href="{% url 'events:event_detail' event.slug %}">View event</a></p>
+{% endif %}
+<form method="post" action="{% if event %}{% url 'events:event_edit' event.slug %}{% else %}{% url 'events:event_create' %}{% endif %}">
+    {% csrf_token %}
+    {{ form }}
+    <button type="submit">{% if event %}Save changes{% else %}Create event{% endif %}</button>
+</form>
+{% endblock %}

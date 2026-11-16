@@ -10,7 +10,7 @@ from pytest_django.asserts import assertRedirects
 
 from accounts.models import User
 from events.models import Event
-from events.permissions import EventOwnerRequiredMixin, can_view_event
+from events.permissions import EventOwnerRequiredMixin, can_edit_event, can_view_event
 from tests.factories import MakeEvent, MakeReservation, MakeUser
 
 pytestmark = [pytest.mark.django_db, pytest.mark.urls('tests.events.urls')]
@@ -221,3 +221,32 @@ def test_only_owner_in_organizers_group_can_view_draft(
     assert event.status == Event.Status.DRAFT
 
     assert can_view_event(make_viewer(role), event) == (role == 'owner')
+
+
+# can_edit_event()
+
+
+@pytest.mark.parametrize('status', [Event.Status.DRAFT, Event.Status.PUBLISHED])
+@pytest.mark.parametrize('role', ROLES)
+def test_only_owner_in_organizers_group_can_edit_event(
+    make_viewer: Callable[[str], User | AnonymousUser],
+    event: Event,
+    role: str,
+    status: str,
+) -> None:
+    event.status = status
+    event.save()
+
+    assert can_edit_event(make_viewer(role), event) == (role == 'owner')
+
+
+@pytest.mark.parametrize('role', ROLES)
+def test_nobody_can_edit_cancelled_event(
+    make_viewer: Callable[[str], User | AnonymousUser],
+    event: Event,
+    role: str,
+) -> None:
+    event.status = Event.Status.CANCELLED
+    event.save()
+
+    assert not can_edit_event(make_viewer(role), event)
