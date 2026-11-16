@@ -1,0 +1,24 @@
+<div class="event-details">
+    <header class="page-header">
+        <h1>{{ event.title }}</h1>
+    </header>
+    {% if event.status == 'cancelled' %}
+    <p class="message message-error">This event has been cancelled.</p>
+    {% elif event.status == 'draft' %}
+    {# Only the event's owner can open a draft. #}
+    <p class="message">This event is a draft: only you can see it.</p>
+    {% endif %}
+    <dl class="event-facts">
+        <dt>Venue</dt>
+        <dd>{{ event.venue }}</dd>
+        <dt>Starts</dt>
+        <dd><time datetime="{{ event.starts_at|date:'c' }}">{{ event.starts_at|date:'D j M Y, H:i' }}</time></dd>
+        <dt>Ends</dt>
+        <dd><time datetime="{{ event.ends_at|date:'c' }}">{{ event.ends_at|date:'D j M Y, H:i' }}</time></dd>
+    </dl>
+    {% if event.description %}
+    <div class="event-description">
+        {{ event.description|linebreaks }}
+    </div>
+    {% endif %}
+</div>

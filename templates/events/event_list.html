@@ -25,7 +25,7 @@
 <ul class="event-list">
     {% for event in events %}
     <li class="event-card">
-        <h2>{{ event.title }}</h2>
+        <h2><a href="{% url 'events:event_detail' event.slug %}">{{ event.title }}</a></h2>
         <p class="event-meta">
             <time datetime="{{ event.starts_at|date:'c' }}">{{ event.starts_at|date:'D j M Y, H:i' }}</time>
             · {{ event.venue }}

@@ -6,6 +6,7 @@ from django.shortcuts import get_object_or_404
 
 from accounts.mixins import OrganizerRequiredMixin
 from accounts.models import User
+from accounts.roles import is_organizer
 
 from .models import Event
 
@@ -13,6 +14,17 @@ from .models import Event
 def is_event_owner(user: User | AnonymousUser, event: Event) -> bool:
     # Compares ids, so it doesn't fetch event.organizer.
     return user.is_authenticated and event.organizer_id == user.pk
+
+
+def can_view_event(user: User | AnonymousUser, event: Event) -> bool:
+    """Whether the user may see the event's page: anyone may, except that a draft is only for its owner.
+
+    As with EventOwnerRequiredMixin, the owner must still be in the organizers group.
+    """
+    if event.status != Event.Status.DRAFT:
+        return True
+    # Ownership first: it needs no query.
+    return is_event_owner(user, event) and is_organizer(user)
 
 
 class EventOwnerRequiredMixin(OrganizerRequiredMixin):

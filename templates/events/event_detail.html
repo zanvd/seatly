@@ -1,0 +1,10 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ event.title }} · Seatly{% endblock %}
+
+{% block content %}
+<article class="event">
+    {% include 'events/_event_details.html' %}
+    {% include 'events/_event_booking.html' %}
+</article>
+{% endblock %}

@@ -1,0 +1,48 @@
+{% if booking.past or booking.seats_left is not None %}
+<section class="event-booking" aria-label="Booking">
+    {% if booking.past == 'ended' %}
+    <p class="message">This event has ended.</p>
+    {% elif booking.past == 'started' %}
+    <p class="message">This event has already started.</p>
+    {% endif %}
+
+    {% if booking.seats_left is not None %}
+    <p class="event-seats">{{ booking.seats_left }} of {{ booking.capacity }} left</p>
+    {% endif %}
+
+    {% if booking.action == 'log_in' %}
+    {# next comes from the view: the event's path. #}
+    <p>
+        <a href="{% url 'accounts:login' %}?next={{ next|urlencode }}">Log in</a>
+        or <a href="{% url 'accounts:signup' %}?next={{ next|urlencode }}">sign up</a>
+        to {% if booking.seats_left %}reserve a seat{% else %}join the waitlist{% endif %}.
+    </p>
+    {% elif booking.action == 'reservation' %}
+    {% with expires_at=booking.reservation.expires_at %}
+    {% if booking.reservation.status == 'confirmed' %}
+    <p>Your seat is confirmed.</p>
+    {% elif booking.hold_expired %}
+    <p>Your hold on a seat expired at <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'H:i' }}</time>.</p>
+    {% else %}
+    <p>
+        We're holding a seat for you until <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'H:i' }}</time>.
+    </p>
+    {% endif %}
+    {% endwith %}
+    {% elif booking.action == 'waitlist_spot' %}
+    <p>You're number {{ booking.waitlist_position }} on the waitlist.</p>
+    {% elif booking.action == 'join_waitlist' %}
+    <form method="post" action="/events/{{ event.slug }}/waitlist/">
+        {% csrf_token %}
+        <button type="submit">Join the waitlist</button>
+    </form>
+    {% endif %}
+
+    {% if booking.can_reserve %}
+    <form method="post" action="/events/{{ event.slug }}/reserve/">
+        {% csrf_token %}
+        <button type="submit">Reserve a seat</button>
+    </form>
+    {% endif %}
+</section>
+{% endif %}

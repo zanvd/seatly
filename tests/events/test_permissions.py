@@ -1,4 +1,7 @@
+from collections.abc import Callable
+
 import pytest
+from django.contrib.auth.models import AnonymousUser
 from django.forms import ModelForm
 from django.test import Client
 from django.urls import reverse
@@ -7,7 +10,7 @@ from pytest_django.asserts import assertRedirects
 
 from accounts.models import User
 from events.models import Event
-from events.permissions import EventOwnerRequiredMixin
+from events.permissions import EventOwnerRequiredMixin, can_view_event
 from tests.factories import MakeEvent, MakeReservation, MakeUser
 
 pytestmark = [pytest.mark.django_db, pytest.mark.urls('tests.events.urls')]
@@ -166,3 +169,55 @@ def test_mixin_listed_after_view_class_is_rejected() -> None:
         class EventUpdateView(UpdateView[Event, ModelForm[Event]], EventOwnerRequiredMixin):
             model = Event
             fields = ['title']
+
+
+# can_view_event()
+
+ROLES = ['owner', 'owner_outside_organizers', 'another_organizer', 'attendee', 'staff', 'superuser', 'visitor']
+
+
+@pytest.fixture
+def make_viewer(make_user: MakeUser, make_organizer: MakeUser, owner: User) -> Callable[[str], User | AnonymousUser]:
+    def make(role: str) -> User | AnonymousUser:
+        match role:
+            case 'owner':
+                return owner
+            case 'owner_outside_organizers':
+                owner.groups.clear()
+                return owner
+            case 'another_organizer':
+                return make_organizer()
+            case 'visitor':
+                return AnonymousUser()
+        user = make_user()
+        user.is_staff = role in ('staff', 'superuser')
+        user.is_superuser = role == 'superuser'
+        user.save(update_fields=['is_staff', 'is_superuser'])
+        return user
+
+    return make
+
+
+@pytest.mark.parametrize('status', [Event.Status.PUBLISHED, Event.Status.CANCELLED])
+@pytest.mark.parametrize('role', ROLES)
+def test_anyone_can_view_published_or_cancelled_event(
+    make_viewer: Callable[[str], User | AnonymousUser],
+    event: Event,
+    role: str,
+    status: str,
+) -> None:
+    event.status = status
+    event.save()
+
+    assert can_view_event(make_viewer(role), event)
+
+
+@pytest.mark.parametrize('role', ROLES)
+def test_only_owner_in_organizers_group_can_view_draft(
+    make_viewer: Callable[[str], User | AnonymousUser],
+    event: Event,
+    role: str,
+) -> None:
+    assert event.status == Event.Status.DRAFT
+
+    assert can_view_event(make_viewer(role), event) == (role == 'owner')

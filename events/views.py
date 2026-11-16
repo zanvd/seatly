@@ -3,12 +3,16 @@ from typing import TYPE_CHECKING, Any
 from django.contrib.auth.decorators import login_not_required
 from django.core.paginator import Page, Paginator
 from django.db.models import Q, QuerySet
+from django.http import Http404
 from django.utils.decorators import method_decorator
 from django.utils.functional import cached_property
-from django.views.generic import ListView
+from django.utils.translation import gettext as _
+from django.views.generic import DetailView, ListView
 
+from .booking import get_booking
 from .forms import EventFilterForm
 from .models import Event
+from .permissions import can_view_event
 
 if TYPE_CHECKING:
     # Exists only in django-stubs: the type ListView.paginate_queryset() takes and returns.
@@ -56,3 +60,45 @@ class EventListView(ListView[Event]):
 
     def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
         return super().get_context_data(**kwargs) | {'filter_form': self.filter_form}
+
+
+@method_decorator(login_not_required, name='dispatch')
+class EventDetailView(DetailView[Event]):
+    """An event's page. A draft is only for its owner; anyone else gets the same 404 as for a missing event."""
+
+    model = Event
+    template_name = 'events/event_detail.html'
+
+    def get_queryset(self) -> QuerySet[Event]:
+        # Other people's drafts are left out by the query, not refused after it. A hidden draft and a missing slug then
+        # take the same path, with the same queries and the same response, down to the Vary: Cookie header that reading
+        # the user adds.
+        user = self.request.user
+        visible = ~Q(status=Event.Status.DRAFT)
+        if user.is_authenticated:
+            visible |= Q(organizer_id=user.pk)
+        return Event.objects.filter(visible)
+
+    def get_object(self, queryset: QuerySet[Event] | None = None) -> Event:
+        event = super().get_object(queryset)
+        if not can_view_event(self.request.user, event):
+            # Only the owner gets here, after leaving the organizers group; it's their own draft, so nothing leaks.
+            raise self.not_found()
+        return event
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        try:
+            booking = get_booking(self.object, self.request.user)
+        except Event.DoesNotExist:
+            # Deleted between its lookup and the seat count.
+            raise self.not_found() from None
+        return super().get_context_data(**kwargs) | {
+            'booking': booking,
+            # base.html adds it to the header's Log in and Sign up links, so they come back here.
+            'next': self.request.path,
+        }
+
+    @staticmethod
+    def not_found() -> Http404:
+        # DetailView's own message for a missing object, so every 404 here reads the same, even with DEBUG on.
+        return Http404(_('No %(verbose_name)s found matching the query') % {'verbose_name': Event._meta.verbose_name})

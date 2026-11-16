@@ -122,7 +122,7 @@ def test_row_shows_title_venue_start_time_and_seats_left(
 
     response = client.get(reverse('events:event_list'))
 
-    assertContains(response, '<h2>Jazz Night</h2>', html=True)
+    assertContains(response, f'<h2><a href="/events/{event.slug}/">Jazz Night</a></h2>', html=True)
     assertContains(
         response,
         f'<time datetime="{starts_at.isoformat()}">{starts_at:%a} 17 May {starts_at.year}, 19:30</time>',

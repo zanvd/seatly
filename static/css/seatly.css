@@ -375,3 +375,48 @@ input[type="radio"] {
     gap: 0.5rem 1.5rem;
     margin-top: 1.5rem;
 }
+
+/* Event page: the details, and beside them on wide screens the booking panel */
+
+.event {
+    display: grid;
+    gap: 1.5rem;
+    align-items: start;
+}
+
+/* Only with a booking panel: a cancelled event has none, and its details take the full width. */
+@media (min-width: 48rem) {
+    .event:has(> .event-booking) {
+        grid-template-columns: minmax(0, 1fr) 18rem;
+    }
+}
+
+.event-facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 0.25rem 1rem;
+    margin: 1rem 0;
+}
+
+.event-facts dt {
+    font-weight: 600;
+}
+
+.event-facts dd {
+    margin: 0;
+}
+
+.event-booking {
+    padding: 1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.event-booking > :first-child {
+    margin-top: 0;
+}
+
+.event-booking > :last-child {
+    margin-bottom: 0;
+}
