@@ -24,7 +24,8 @@ class SeatsLeft(TypedDict):
     seats_left: int
 
 
-def _violates(exc: IntegrityError, constraint_name: str) -> bool:
+def violates(exc: IntegrityError, constraint_name: str) -> bool:
+    """Whether the error is a violation of the unique constraint of that name."""
     cause = exc.__cause__
     return isinstance(cause, UniqueViolation) and cause.diag.constraint_name == constraint_name
 
@@ -116,7 +117,7 @@ class Event(models.Model):
                     super().save(**kwargs)
             except IntegrityError as exc:
                 self.slug = ''
-                if attempt == SLUG_SAVE_ATTEMPTS - 1 or not _violates(exc, SLUG_CONSTRAINT):
+                if attempt == SLUG_SAVE_ATTEMPTS - 1 or not violates(exc, SLUG_CONSTRAINT):
                     raise
             else:
                 return

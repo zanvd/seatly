@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -6,6 +6,14 @@ from django.utils import timezone
 
 from events.models import Event, Reservation, WaitlistEntry
 from tests.factories import MakeEvent, MakeReservation, MakeUser, MakeWaitlistEntry
+
+
+@pytest.fixture
+def frozen_now(monkeypatch: pytest.MonkeyPatch) -> datetime:
+    """Stop the clock: from here on, timezone.now() returns this."""
+    now = timezone.now()
+    monkeypatch.setattr(timezone, 'now', lambda: now)
+    return now
 
 
 @pytest.fixture

@@ -374,14 +374,12 @@ def test_past_event_shows_notice_and_no_actions(
 
 def test_event_is_bookable_until_it_starts(
     client: Client,
-    monkeypatch: pytest.MonkeyPatch,
+    frozen_now: datetime,
     make_event: MakeEvent,
     attendee: User,
 ) -> None:
-    now = timezone.now()
-    event = make_event(starts_at=now + timedelta(microseconds=1), status=PUBLISHED)
+    event = make_event(starts_at=frozen_now + timedelta(microseconds=1), status=PUBLISHED)
     client.force_login(attendee)
-    monkeypatch.setattr(timezone, 'now', lambda: now)
 
     section = booking_section(page(client, event))
 
@@ -398,17 +396,15 @@ def test_event_is_bookable_until_it_starts(
 )
 def test_start_and_end_times_count_as_past(
     client: Client,
-    monkeypatch: pytest.MonkeyPatch,
+    frozen_now: datetime,
     make_event: MakeEvent,
     attendee: User,
     starts_in: timedelta,
     ends_in: timedelta,
     notice: str,
 ) -> None:
-    now = timezone.now()
-    event = make_event(starts_at=now + starts_in, ends_at=now + ends_in, status=PUBLISHED)
+    event = make_event(starts_at=frozen_now + starts_in, ends_at=frozen_now + ends_in, status=PUBLISHED)
     client.force_login(attendee)
-    monkeypatch.setattr(timezone, 'now', lambda: now)
 
     section = booking_section(page(client, event))
 

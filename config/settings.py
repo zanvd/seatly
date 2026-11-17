@@ -131,3 +131,8 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
+# Reservations
+
+# How long a new reservation holds its seat for the user to confirm it.
+SEAT_HOLD_MINUTES = 10

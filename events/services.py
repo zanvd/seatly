@@ -1,10 +1,13 @@
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import suppress
+from datetime import timedelta
+from typing import Any, Final
 
+from django.conf import settings
 from django.core.mail import EmailMessage, mailers
 from django.core.mail.backends.base import BaseEmailBackend
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q, QuerySet
 from django.template.loader import render_to_string
 from django.utils import timezone
@@ -12,6 +15,8 @@ from django.utils import timezone
 from accounts.models import User
 
 from .models import Event, Reservation, WaitlistEntry
+from .models.event import violates
+from .models.reservation import ACTIVE_UNIQUE_CONSTRAINT, ReservationStatus
 
 # Not under the django logger: with DEBUG off and no LOGGING setting, Django's own loggers drop errors, while Python
 # still prints this one's to stderr.
@@ -130,3 +135,153 @@ def _close_quietly(mailer: BaseEmailBackend) -> None:
     # Closing a broken connection can raise, and there's nothing left to do about it.
     with suppress(Exception):
         mailer.close()
+
+
+# Reservations
+
+
+class ReservationError(Exception):
+    """A reservation change the service refused. Views turn each kind into a message for the user."""
+
+
+class EventNotOpen(ReservationError):
+    """The event can't be reserved: it isn't published, or it has already started."""
+
+
+class EventFull(ReservationError):
+    """Every seat of the event is held or confirmed."""
+
+
+class AlreadyReserved(ReservationError):
+    """The user already has a held or confirmed reservation for the event."""
+
+
+class HoldExpired(ReservationError):
+    """The hold reached its expires_at before it was confirmed, and its seat is gone."""
+
+
+class InvalidTransition(ReservationError):
+    """The reservation's status doesn't allow the change, such as confirming a cancelled reservation."""
+
+
+# The reservation state diagram. A hold is confirmed by its user, expires, or is cancelled, and a confirmed reservation
+# can only be cancelled. Cancelled and expired are final.
+TRANSITIONS: Final[Mapping[str, frozenset[str]]] = {
+    Reservation.Status.HELD: frozenset(
+        {Reservation.Status.CONFIRMED, Reservation.Status.EXPIRED, Reservation.Status.CANCELLED}
+    ),
+    Reservation.Status.CONFIRMED: frozenset({Reservation.Status.CANCELLED}),
+}
+
+
+def reserve(user: User, event: Event) -> Reservation:
+    """Hold a seat of the event for the user, for SEAT_HOLD_MINUTES, and return the new held reservation.
+
+    Goes by the stored event row, locked until the transaction ends, so two people can't both take the last seat: the
+    second waits for the first to commit, then counts that seat as taken. Raises EventNotOpen unless the event is
+    published and hasn't started, EventFull if every seat is held or confirmed, and AlreadyReserved if the user has a
+    held or confirmed reservation for it, even when it's full. Raises Event.DoesNotExist if the event has been deleted.
+
+    A hold past its expires_at still takes its seat until it's marked expired. A user on the event's waitlist leaves it
+    once they have the seat, in the same transaction.
+    """
+    with transaction.atomic():
+        locked = Event.objects.select_for_update().get(pk=event.pk)
+        now = timezone.now()
+        if locked.status != Event.Status.PUBLISHED or locked.starts_at <= now:
+            raise EventNotOpen(f'Event {locked.pk} is not open for reservations.')
+        active = Reservation.objects.active().filter(event=locked)
+        if active.count() >= locked.capacity:
+            # Their own reservation may be what fills it, and they'd be offered the waitlist instead of their seat.
+            if active.filter(user=user).exists():
+                raise AlreadyReserved(f'User {user.pk} already has a reservation for event {locked.pk}.')
+            raise EventFull(f'Event {locked.pk} is full.')
+        # No savepoint around the insert: if it fails, the exception raised below rolls this whole block back.
+        try:
+            reservation = Reservation.objects.create(
+                event=locked,
+                user=user,
+                status=Reservation.Status.HELD,
+                expires_at=now + timedelta(minutes=settings.SEAT_HOLD_MINUTES),
+            )
+        except IntegrityError as exc:
+            if violates(exc, ACTIVE_UNIQUE_CONSTRAINT):
+                raise AlreadyReserved(f'User {user.pk} already has a reservation for event {locked.pk}.') from exc
+            raise
+        # Left on it, they'd still count ahead of everyone behind them, and promotion could pick them for a second seat.
+        WaitlistEntry.objects.filter(event=locked, user=user).delete()
+        return reservation
+
+
+def confirm(reservation: Reservation) -> None:
+    """Confirm a hold before its expires_at, setting confirmed_at.
+
+    At or after its expires_at, the hold is marked expired, its seat goes to the waitlist, and once that has committed
+    HoldExpired is raised. HoldExpired is raised too for a hold already marked expired, and InvalidTransition for a
+    reservation that is confirmed or cancelled. The reservation passed in is refreshed from the stored row either way.
+    Raises Reservation.DoesNotExist if the reservation has been deleted.
+
+    Durable: a caller's transaction would otherwise hold the expiry back, and roll it back when HoldExpired passes
+    through it. So it can't be called inside one, and raises RuntimeError there.
+    """
+    with transaction.atomic(durable=True):
+        event = _lock(reservation)
+        if reservation.status == Reservation.Status.EXPIRED:
+            raise HoldExpired(f'The hold on reservation {reservation.pk} has expired.')
+        now = timezone.now()
+        expires_at = reservation.expires_at  # set for every hold, by a check constraint
+        expired = reservation.status == Reservation.Status.HELD and expires_at is not None and expires_at <= now
+        if expired:
+            _move(reservation, Reservation.Status.EXPIRED)
+            promote_waitlist(event)
+        else:
+            _move(reservation, Reservation.Status.CONFIRMED, confirmed_at=now)
+    # Outside the block: raised inside it, the exception would roll the expiry back.
+    if expired:
+        raise HoldExpired(f'The hold on reservation {reservation.pk} has expired.')
+
+
+def cancel(reservation: Reservation) -> None:
+    """Cancel a held or confirmed reservation, and give its seat to the waitlist.
+
+    Raises InvalidTransition for a reservation that is already cancelled or expired. The reservation passed in is
+    refreshed from the stored row either way. Raises Reservation.DoesNotExist if the reservation has been deleted.
+    """
+    with transaction.atomic():
+        event = _lock(reservation)
+        _move(reservation, Reservation.Status.CANCELLED)
+        promote_waitlist(event)
+
+
+def promote_waitlist(event: Event) -> None:
+    """Give the event's free seats to its waitlist. A no-op until waitlist promotion exists.
+
+    Called in the transaction that freed a seat, after the change and with the event locked, so the seat can go to the
+    waitlist before anyone else can reserve it.
+    """
+
+
+def _lock(reservation: Reservation) -> Event:
+    """Lock the reservation's event, then the reservation, refresh the reservation from its row, and return the event.
+
+    The event first, as reserve() and cancel_event() lock: cancel_event() locks the event and then the reservations it
+    cancels, so a change that locked the reservation first and the event after, to promote the waitlist, could deadlock
+    with it. Locking the reservation too means a change made to it since it was read, such as by the expiry job, is
+    seen rather than overwritten.
+    """
+    event = Event.objects.select_for_update().get(pk=reservation.event_id)
+    reservation.refresh_from_db(from_queryset=Reservation.objects.select_for_update())
+    return event
+
+
+def _move(reservation: Reservation, to: ReservationStatus, **fields: Any) -> None:
+    """Move the reservation to the status given and save it, with any other fields given, or raise InvalidTransition.
+
+    Saves nothing else, and changes nothing on the instance when it raises.
+    """
+    if to not in TRANSITIONS.get(reservation.status, frozenset()):
+        raise InvalidTransition(f'Reservation {reservation.pk} cannot go from {reservation.status} to {to}.')
+    reservation.status = to
+    for name, value in fields.items():
+        setattr(reservation, name, value)
+    reservation.save(update_fields=['status', *fields])

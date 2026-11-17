@@ -13,6 +13,7 @@ class ReservationStatus(models.TextChoices):
 
 
 ACTIVE_STATUSES: Final = (ReservationStatus.HELD, ReservationStatus.CONFIRMED)
+ACTIVE_UNIQUE_CONSTRAINT: Final = 'reservation_active_unique'
 
 
 class ReservationQuerySet(models.QuerySet['Reservation']):
@@ -38,7 +39,7 @@ class Reservation(models.Model):
             models.UniqueConstraint(
                 fields=['event', 'user'],
                 condition=Q(status__in=ACTIVE_STATUSES),
-                name='reservation_active_unique',
+                name=ACTIVE_UNIQUE_CONSTRAINT,
                 violation_error_message='This user already has an active reservation for this event.',
             ),
             models.CheckConstraint(

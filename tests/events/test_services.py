@@ -1,27 +1,35 @@
 import logging
-from collections.abc import Sequence
-from datetime import timedelta
+import pickle
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
 from smtplib import SMTPServerDisconnected
 from typing import Any
 
 import pytest
-from django.conf import settings
 from django.core.mail import EmailMessage
 from django.core.mail.backends import locmem
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.utils import dateformat, timezone
-from pytest_django import DjangoCaptureOnCommitCallbacks
+from pytest_django import DjangoCaptureOnCommitCallbacks, Settings
 
 from accounts.models import User
 from events import services
 from events.models import Event, Reservation, WaitlistEntry
 from events.services import (
+    AlreadyReserved,
+    EventFull,
+    EventNotOpen,
+    HoldExpired,
+    InvalidTransition,
     affected_attendees,
+    cancel,
     cancel_event,
+    confirm,
     count_cancellation_emails,
     is_cancellable,
     publish_event,
+    reserve,
 )
 from tests.factories import MakeEvent, MakeReservation, MakeUser, MakeWaitlistEntry
 
@@ -33,6 +41,8 @@ CANCELLED = Event.Status.CANCELLED
 
 HELD = Reservation.Status.HELD
 CONFIRMED = Reservation.Status.CONFIRMED
+EXPIRED = Reservation.Status.EXPIRED
+RESERVATION_CANCELLED = Reservation.Status.CANCELLED
 
 
 @pytest.fixture
@@ -235,6 +245,7 @@ def test_cancel_event_emails_each_affected_attendee_once(
 def test_cancellation_email(
     django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
     mailoutbox: list[EmailMessage],
+    settings: Settings,
     make_user: MakeUser,
     make_reservation: MakeReservation,
     event: Event,
@@ -416,14 +427,12 @@ def test_cancel_event_leaves_ended_events_alone(
     ids=['under-way', 'at-its-end'],
 )
 def test_event_can_be_cancelled_until_it_ends(
-    monkeypatch: pytest.MonkeyPatch,
+    frozen_now: datetime,
     make_event: MakeEvent,
     ends_in: timedelta,
     cancellable: bool,
 ) -> None:
-    now = timezone.now()
-    event = make_event(starts_at=now - timedelta(hours=1), ends_at=now + ends_in, status=PUBLISHED)
-    monkeypatch.setattr(timezone, 'now', lambda: now)
+    event = make_event(starts_at=frozen_now - timedelta(hours=1), ends_at=frozen_now + ends_in, status=PUBLISHED)
 
     assert is_cancellable(event) is cancellable
     assert cancel_event(event) is cancellable
@@ -576,3 +585,413 @@ def test_error_in_the_email_callback_is_logged_without_listing_attendees(
         'Error calling cancel_event.<locals>.send_emails in on_commit() (no mailer configured).'
     )
     assert 'casey' not in caplog.text
+
+
+# Reservations
+
+
+@pytest.fixture
+def promotions(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Event, int]]:
+    """Record each promote_waitlist() call: the event, and the seats it had left at that moment."""
+    calls: list[tuple[Event, int]] = []
+
+    def record(event: Event) -> None:
+        calls.append((event, Event.objects.with_seats_left().get(pk=event.pk).seats_left))
+
+    monkeypatch.setattr(services, 'promote_waitlist', record)
+    return calls
+
+
+def lock_reads(queries: CaptureQueriesContext) -> list[str]:
+    """The SELECTs run, in order, cut to the table read and whether it locks: 'events_event FOR UPDATE', ..."""
+    reads = []
+    for query in queries:
+        sql = query['sql']
+        if sql.startswith('SELECT'):
+            table = sql.split(' FROM "', 1)[1].split('"', 1)[0]
+            reads.append(f'{table} FOR UPDATE' if sql.endswith(' FOR UPDATE') else table)
+    return reads
+
+
+# reserve()
+
+
+def test_reserve_holds_a_seat_for_seat_hold_minutes(
+    settings: Settings,
+    frozen_now: datetime,
+    make_user: MakeUser,
+    event: Event,
+) -> None:
+    settings.SEAT_HOLD_MINUTES = 7
+    user = make_user()
+
+    reservation = reserve(user, event)
+
+    stored = Reservation.objects.get()
+    assert stored == reservation
+    assert (stored.event, stored.user, stored.status) == (event, user, HELD)
+    assert stored.expires_at == frozen_now + timedelta(minutes=7)
+    assert stored.confirmed_at is None
+
+
+def test_reserving_the_last_seat_succeeds_once_and_fails_for_the_next_user(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    event = make_event(capacity=2, status=PUBLISHED)
+    make_reservation(event=event, status=CONFIRMED)
+    last, next_user = make_user(), make_user()
+
+    assert reserve(last, event).status == HELD
+    with pytest.raises(EventFull):
+        reserve(next_user, event)
+
+    assert Reservation.objects.active().filter(event=event).count() == 2
+    assert not Reservation.objects.filter(user=next_user).exists()
+
+
+@pytest.mark.parametrize('status', [RESERVATION_CANCELLED, EXPIRED])
+def test_inactive_reservation_takes_no_seat_and_does_not_block_its_user(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+) -> None:
+    event = make_event(capacity=1, status=PUBLISHED)
+    user = make_user()
+    make_reservation(event=event, user=user, status=status)
+
+    assert reserve(user, event).status == HELD
+
+
+def test_hold_past_its_expires_at_still_takes_its_seat(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    # Until it's marked expired, as the event page's seat count has it.
+    event = make_event(capacity=1, status=PUBLISHED)
+    make_reservation(event=event, expires_at=timezone.now() - timedelta(minutes=1))
+
+    with pytest.raises(EventFull):
+        reserve(make_user(), event)
+
+
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_reserving_twice_raises_already_reserved(
+    make_user: MakeUser,
+    make_reservation: MakeReservation,
+    event: Event,
+    status: str,
+) -> None:
+    user = make_user()
+    existing = make_reservation(event=event, user=user, status=status)
+
+    with pytest.raises(AlreadyReserved) as exc_info:
+        reserve(user, event)
+
+    # From the partial unique constraint.
+    assert isinstance(exc_info.value.__cause__, IntegrityError)
+    assert list(Reservation.objects.filter(user=user)) == [existing]
+    assert stored_status(existing) == status
+
+
+def test_reserving_twice_raises_already_reserved_on_a_full_event(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    # Their own seat is what fills it, so EventFull would offer them the waitlist.
+    event = make_event(capacity=1, status=PUBLISHED)
+    user = make_user()
+    make_reservation(event=event, user=user)
+
+    with pytest.raises(AlreadyReserved):
+        reserve(user, event)
+
+
+def test_reserving_takes_the_user_off_the_events_waitlist(
+    make_user: MakeUser,
+    make_waitlist_entry: MakeWaitlistEntry,
+    event: Event,
+) -> None:
+    # The event page offers a waitlisted user a free seat, so a newcomer can't take it from under them.
+    user = make_user()
+    make_waitlist_entry(event=event, user=user)
+    behind = make_waitlist_entry(event=event)
+    elsewhere = make_waitlist_entry(user=user)
+
+    reserve(user, event)
+
+    assert set(WaitlistEntry.objects.all()) == {behind, elsewhere}
+
+
+def test_reserving_a_full_event_keeps_the_users_waitlist_spot(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    event = make_event(capacity=1, status=PUBLISHED)
+    make_reservation(event=event)
+    entry = make_waitlist_entry(event=event)
+
+    with pytest.raises(EventFull):
+        reserve(entry.user, event)
+
+    assert list(WaitlistEntry.objects.all()) == [entry]
+
+
+@pytest.mark.parametrize(
+    ('status', 'starts_in'),
+    [
+        (DRAFT, timedelta(days=1)),
+        (CANCELLED, timedelta(days=1)),
+        (PUBLISHED, timedelta(0)),
+        (PUBLISHED, -timedelta(hours=1)),
+        (PUBLISHED, -timedelta(hours=3)),
+    ],
+    ids=['draft', 'cancelled', 'starting-now', 'under-way', 'ended'],
+)
+def test_reserve_rejects_events_that_are_not_published_and_upcoming(
+    frozen_now: datetime,
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    status: str,
+    starts_in: timedelta,
+) -> None:
+    # make_event() ends it two hours after it starts.
+    event = make_event(status=status, starts_at=frozen_now + starts_in)
+
+    with pytest.raises(EventNotOpen):
+        reserve(make_user(), event)
+
+    assert not Reservation.objects.exists()
+
+
+@pytest.mark.parametrize(
+    ('change', 'error'),
+    [({'status': CANCELLED}, EventNotOpen), ({'capacity': 1}, EventFull)],
+    ids=['cancelled', 'capacity-lowered'],
+)
+def test_reserve_goes_by_the_stored_event(
+    make_user: MakeUser,
+    make_reservation: MakeReservation,
+    event: Event,
+    change: dict[str, Any],
+    error: type[Exception],
+) -> None:
+    # Changed since the instance was read, such as by its organizer.
+    make_reservation(event=event)
+    Event.objects.filter(pk=event.pk).update(**change)
+
+    with pytest.raises(error):
+        reserve(make_user(), event)
+
+
+def test_reserve_locks_the_event_before_counting_its_seats(make_user: MakeUser, event: Event) -> None:
+    # Without the lock, two people could both count the last seat as free.
+    user = make_user()
+
+    with CaptureQueriesContext(connection) as queries:
+        reserve(user, event)
+
+    assert lock_reads(queries) == ['events_event FOR UPDATE', 'events_reservation']
+
+
+# confirm()
+
+
+def test_confirm_confirms_a_hold_before_its_expires_at(
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+) -> None:
+    reservation = make_reservation(expires_at=frozen_now + timedelta(microseconds=1))
+
+    confirm(reservation)
+
+    # The instance passed in is up to date.
+    assert (reservation.status, reservation.confirmed_at) == (CONFIRMED, frozen_now)
+    stored = Reservation.objects.get(pk=reservation.pk)
+    assert (stored.status, stored.confirmed_at) == (CONFIRMED, frozen_now)
+    # It frees no seat.
+    assert promotions == []
+
+
+@pytest.mark.parametrize('expired_for', [timedelta(0), timedelta(minutes=1)], ids=['at-expires-at', 'after'])
+def test_confirming_after_expires_at_raises_hold_expired_and_leaves_the_hold_expired(
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    expired_for: timedelta,
+) -> None:
+    reservation = make_reservation(expires_at=frozen_now - expired_for)
+
+    with pytest.raises(HoldExpired):
+        confirm(reservation)
+
+    assert reservation.status == EXPIRED
+    # Raised inside the atomic block, the exception would have rolled the expiry back. Under pytest-django that block is
+    # a savepoint, so this shows the raise comes after it, not that it commits.
+    stored = Reservation.objects.get(pk=reservation.pk)
+    assert (stored.status, stored.confirmed_at) == (EXPIRED, None)
+
+
+def test_expiring_a_hold_on_confirm_gives_its_seat_to_the_waitlist(
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+) -> None:
+    event = make_event(capacity=1, status=PUBLISHED)
+    reservation = make_reservation(event=event, expires_at=frozen_now)
+
+    with pytest.raises(HoldExpired):
+        confirm(reservation)
+
+    # Once, with the seat already freed.
+    assert promotions == [(event, 1)]
+
+
+def test_confirming_a_hold_already_marked_expired_raises_hold_expired(
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+) -> None:
+    # Marked by the expiry job, which gave its seat to the waitlist then.
+    reservation = make_reservation(status=EXPIRED)
+
+    with pytest.raises(HoldExpired):
+        confirm(reservation)
+
+    assert stored_status(reservation) == EXPIRED
+    assert promotions == []
+
+
+@pytest.mark.parametrize('status', [CONFIRMED, RESERVATION_CANCELLED])
+def test_confirm_rejects_confirmed_and_cancelled_reservations(
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+    status: str,
+) -> None:
+    reservation = make_reservation(status=status)
+    confirmed_at = reservation.confirmed_at
+
+    with pytest.raises(InvalidTransition) as exc_info:
+        confirm(reservation)
+
+    assert str(exc_info.value) == f'Reservation {reservation.pk} cannot go from {status} to confirmed.'
+    stored = Reservation.objects.get(pk=reservation.pk)
+    assert (stored.status, stored.confirmed_at) == (status, confirmed_at)
+    assert promotions == []
+
+
+def test_confirm_goes_by_the_stored_reservation(make_reservation: MakeReservation) -> None:
+    # Cancelled since the instance was read, such as from another tab.
+    reservation = make_reservation()
+    Reservation.objects.filter(pk=reservation.pk).update(status=RESERVATION_CANCELLED)
+
+    with pytest.raises(InvalidTransition):
+        confirm(reservation)
+
+    assert reservation.status == RESERVATION_CANCELLED
+
+
+def test_confirm_refuses_to_run_inside_a_transaction(frozen_now: datetime, make_reservation: MakeReservation) -> None:
+    # The caller's transaction would roll the expiry back as HoldExpired passed through it.
+    reservation = make_reservation(expires_at=frozen_now)
+
+    with pytest.raises(RuntimeError, match='durable'), transaction.atomic():
+        confirm(reservation)
+
+    assert stored_status(reservation) == HELD
+
+
+# cancel()
+
+
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_cancel_cancels_held_and_confirmed_reservations(make_reservation: MakeReservation, status: str) -> None:
+    reservation = make_reservation(status=status)
+    confirmed_at = reservation.confirmed_at
+
+    cancel(reservation)
+
+    assert reservation.status == RESERVATION_CANCELLED
+    stored = Reservation.objects.get(pk=reservation.pk)
+    assert stored.status == RESERVATION_CANCELLED
+    # Kept, as a record of when it was confirmed.
+    assert stored.confirmed_at == confirmed_at
+
+
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_cancel_gives_the_seat_to_the_waitlist(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+    status: str,
+) -> None:
+    event = make_event(capacity=1, status=PUBLISHED)
+    reservation = make_reservation(event=event, status=status)
+
+    cancel(reservation)
+
+    # Once, with the seat already freed.
+    assert promotions == [(event, 1)]
+
+
+@pytest.mark.parametrize('status', [RESERVATION_CANCELLED, EXPIRED])
+def test_cancel_rejects_cancelled_and_expired_reservations(
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+    status: str,
+) -> None:
+    reservation = make_reservation(status=status)
+
+    with pytest.raises(InvalidTransition) as exc_info:
+        cancel(reservation)
+
+    assert str(exc_info.value) == f'Reservation {reservation.pk} cannot go from {status} to cancelled.'
+    assert stored_status(reservation) == status
+    assert promotions == []
+
+
+def test_invalid_transition_survives_pickling(make_reservation: MakeReservation) -> None:
+    # As it must to reach a Celery result backend from a task that raised it.
+    reservation = make_reservation(status=RESERVATION_CANCELLED)
+
+    with pytest.raises(InvalidTransition) as exc_info:
+        cancel(reservation)
+
+    unpickled = pickle.loads(pickle.dumps(exc_info.value))
+    assert type(unpickled) is InvalidTransition
+    assert str(unpickled) == str(exc_info.value)
+
+
+def test_cancel_goes_by_the_stored_reservation(
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+) -> None:
+    # Marked expired since the instance was read, by the expiry job.
+    reservation = make_reservation()
+    Reservation.objects.filter(pk=reservation.pk).update(status=EXPIRED)
+
+    with pytest.raises(InvalidTransition):
+        cancel(reservation)
+
+    assert reservation.status == EXPIRED
+    assert promotions == []
+
+
+@pytest.mark.parametrize('change', [confirm, cancel])
+def test_confirm_and_cancel_lock_the_event_then_the_reservation(
+    make_reservation: MakeReservation,
+    change: Callable[[Reservation], None],
+) -> None:
+    # The event first, as cancel_event() does, so the two can't deadlock. The reservation too, so a change made to it
+    # since it was read, such as by the expiry job, is seen rather than overwritten.
+    reservation = make_reservation()
+
+    with CaptureQueriesContext(connection) as queries:
+        change(reservation)
+
+    assert lock_reads(queries)[:2] == ['events_event FOR UPDATE', 'events_reservation FOR UPDATE']
