@@ -135,4 +135,4 @@ MAILERS = {
 # Reservations
 
 # How long a new reservation holds its seat for the user to confirm it.
-SEAT_HOLD_MINUTES = 10
+SEAT_HOLD_MINUTES: int = env.int('SEAT_HOLD_MINUTES')

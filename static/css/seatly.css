@@ -437,6 +437,12 @@ input[type="radio"] {
     margin-bottom: 0;
 }
 
+/* Digits of equal width, so the countdown doesn't jitter as it ticks. */
+.hold-countdown [role="timer"] {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
 /* A confirmation page's button, with the way back beside it. */
 
 .confirm-actions {

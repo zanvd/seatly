@@ -14,6 +14,7 @@
     <meta property="og:image" content="{{ og_image_url }}">
     {% endif %}
     <link rel="stylesheet" href="{% static 'css/seatly.css' %}">
+    {% block head %}{% endblock %}
 </head>
 <body>
 <a class="skip-link" href="#content">Skip to content</a>

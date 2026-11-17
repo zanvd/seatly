@@ -12,4 +12,5 @@ urlpatterns = [
     path('events/<slug:slug>/edit/', views.EventUpdateView.as_view(), name='event_edit'),
     path('events/<slug:slug>/publish/', views.EventPublishView.as_view(), name='event_publish'),
     path('events/<slug:slug>/cancel/', views.EventCancelView.as_view(), name='event_cancel'),
+    path('events/<slug:slug>/reserve/', views.EventReserveView.as_view(), name='event_reserve'),
 ]

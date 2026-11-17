@@ -40,10 +40,11 @@ def can_edit_event(user: User | AnonymousUser, event: Event) -> bool:
 
 
 def own_or_not_draft(user: User | AnonymousUser) -> Q:
-    """The user's own events and anyone's but drafts, for an EventOwnerRequiredMixin view's get_event_queryset().
+    """The user's own events and anyone's but drafts, for any view that looks up an event by its slug.
 
-    Someone else's draft is then a 404, as on its event page, so it can't be told from a missing slug. Their other
-    events are still a 403, from the access check.
+    Someone else's draft is then a 404, as on its event page, so it can't be told from a missing slug. What the view
+    does with the other events is up to it: an EventOwnerRequiredMixin view's get_event_queryset() still has its access
+    check refuse them with a 403, while the reserve view lets anyone reserve them.
     """
     return Q(organizer_id=user.pk) | ~Q(status=Event.Status.DRAFT)
 

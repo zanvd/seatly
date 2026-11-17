@@ -1,17 +1,22 @@
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_not_required
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.auth.views import redirect_to_login
 from django.contrib.messages.views import SuccessMessageMixin
 from django.core.paginator import Page, Paginator
 from django.db import transaction
 from django.db.models import Q, QuerySet
-from django.http import Http404, HttpRequest, HttpResponse, HttpResponseBase
-from django.shortcuts import redirect
+from django.http import Http404, HttpRequest, HttpResponse, HttpResponseBase, HttpResponseRedirect
+from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
+from django.utils.cache import add_never_cache_headers
 from django.utils.decorators import method_decorator
 from django.utils.functional import cached_property
 from django.utils.translation import gettext as _
+from django.utils.translation import ngettext
 from django.views import View
 from django.views.generic import CreateView, DetailView, ListView, TemplateView, UpdateView
 
@@ -20,10 +25,19 @@ from accounts.models import User
 
 from .booking import get_booking
 from .forms import EventFilterForm, EventForm
-from .models import Event
+from .models import Event, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
 from .permissions import EventOwnerRequiredMixin, can_edit_event, can_manage_event, can_view_event, own_or_not_draft
-from .services import affected_attendees, cancel_event, is_cancellable, publish_event
+from .services import (
+    AlreadyReserved,
+    EventFull,
+    EventNotOpen,
+    affected_attendees,
+    cancel_event,
+    is_cancellable,
+    publish_event,
+    reserve,
+)
 
 if TYPE_CHECKING:
     # Exists only in django-stubs: the type ListView.paginate_queryset() takes and returns.
@@ -113,6 +127,14 @@ class EventDetailView(DetailView[Event]):
             # base.html adds it to the header's Log in and Sign up links, so they come back here.
             'next': self.request.path,
         }
+
+    def render_to_response(self, context: dict[str, Any], **response_kwargs: Any) -> HttpResponse:
+        response = super().render_to_response(context, **response_kwargs)
+        if context['booking'].hold_seconds_left:
+            # The countdown starts from the seconds left when the page was rendered. A copy the browser kept, such as
+            # the one it shows on Back, would start it again from there, so it must fetch the page again instead.
+            add_never_cache_headers(response)
+        return response
 
 
 def event_not_found() -> Http404:
@@ -233,3 +255,49 @@ class EventCancelView(EventOwnerRequiredMixin, TemplateView):
         else:
             messages.error(request, "An event that has ended can't be cancelled.")
         return redirect('events:event_detail', self.event.slug)
+
+
+# LoginRequiredMixin checks the login, not LoginRequiredMiddleware: the middleware would send a visitor back here after
+# logging in, and this URL only takes a POST.
+@method_decorator(login_not_required, name='dispatch')
+class EventReserveView(LoginRequiredMixin, View):
+    """Hold a seat of the event for the user, then go back to its page, which shows the hold. POST only.
+
+    Someone else's draft is a 404, as on its page. Whatever reserve() refuses becomes a message on the event's page.
+    """
+
+    http_method_names = ['post']
+
+    def handle_no_permission(self) -> HttpResponseRedirect:
+        # Back to the event's page after logging in, rather than to this URL, which only takes a POST.
+        return redirect_to_login(reverse('events:event_detail', args=[self.kwargs['slug']]))
+
+    def post(self, request: HttpRequest, slug: str) -> HttpResponse:
+        # LoginRequiredMixin lets only a logged-in user through.
+        user = cast('User', request.user)
+        event = get_object_or_404(Event.objects.filter(own_or_not_draft(user)), slug=slug)
+        if not can_view_event(user, event):
+            # Only the owner gets here, after leaving the organizers group: their draft's page is a 404 too.
+            raise event_not_found()
+        try:
+            reserve(user, event)
+        except Event.DoesNotExist:
+            # Deleted since it was looked up, such as in the admin.
+            raise event_not_found() from None
+        except AlreadyReserved:
+            # Such as from a second click on the button.
+            messages.info(request, 'You already have a reservation for this event.')
+        except EventFull:
+            # The event's page then offers the waitlist, or shows the user's place on it.
+            if WaitlistEntry.objects.filter(event=event, user=user).exists():
+                messages.warning(request, 'Sorry, this event is full. You keep your place on the waitlist.')
+            else:
+                messages.warning(request, 'Sorry, this event is full. You can join the waitlist instead.')
+        except EventNotOpen:
+            # A draft, or an event cancelled or started since its page was shown. The event's page says which.
+            messages.error(request, "This event can't be reserved.")
+        else:
+            minutes = settings.SEAT_HOLD_MINUTES
+            message = ngettext('Seat held for %(count)d minute.', 'Seat held for %(count)d minutes.', minutes)
+            messages.success(request, message % {'count': minutes})
+        return redirect('events:event_detail', event.slug)

@@ -3,8 +3,10 @@ import re
 from datetime import datetime, timedelta
 
 import pytest
+from django.contrib.staticfiles import finders
 from django.db import connection
 from django.template.loader import render_to_string
+from django.templatetags.static import static
 from django.test import Client, RequestFactory
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -448,7 +450,7 @@ def test_attendee_can_reserve_while_seats_are_left(
 
     section = booking_section(page(client, event))
 
-    assert f'<form method="post" action="/events/{event.slug}/reserve/">' in section
+    assert f'<form method="post" action="{reverse("events:event_reserve", args=[event.slug])}">' in section
     assert 'name="csrfmiddlewaretoken"' in section
     assertInHTML('<button type="submit">Reserve a seat</button>', section)
     assert 'waitlist' not in section
@@ -474,11 +476,12 @@ def test_attendee_can_join_waitlist_when_full(
 
 def test_attendee_sees_their_held_reservation(
     client: Client,
+    frozen_now: datetime,
     make_reservation: MakeReservation,
     attendee: User,
     event: Event,
 ) -> None:
-    reservation = make_reservation(event=event, user=attendee)
+    reservation = make_reservation(event=event, user=attendee, expires_at=frozen_now + timedelta(minutes=10))
     client.force_login(attendee)
 
     section = booking_section(page(client, event))
@@ -489,7 +492,115 @@ def test_attendee_sees_their_held_reservation(
         f'<time datetime="{expires_at.isoformat()}">{expires_at:%H:%M}</time>.</p>',
         section,
     )
+    assertInHTML(
+        '<p class="hold-countdown">Time left: <span role="timer" data-seconds-left="600">10:00</span></p>',
+        section,
+    )
     assert '<form' not in section
+
+
+@pytest.mark.parametrize(
+    ('expires_in', 'seconds_left', 'shown'),
+    [
+        (timedelta(minutes=9, seconds=4, microseconds=200_000), 545, '9:05'),
+        (timedelta(seconds=61), 61, '1:01'),
+        (timedelta(microseconds=1), 1, '0:01'),
+    ],
+    ids=['minutes', 'just-over-a-minute', 'last-second'],
+)
+def test_countdown_rounds_the_time_left_up(
+    client: Client,
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    attendee: User,
+    event: Event,
+    expires_in: timedelta,
+    seconds_left: int,
+    shown: str,
+) -> None:
+    # So it reaches 0:00 only once the hold has expired, and the page it reloads shows that.
+    make_reservation(event=event, user=attendee, expires_at=frozen_now + expires_in)
+    client.force_login(attendee)
+
+    section = booking_section(page(client, event))
+
+    assertInHTML(f'<span role="timer" data-seconds-left="{seconds_left}">{shown}</span>', section)
+
+
+def countdown_script() -> str:
+    return f'<script src="{static("js/countdown.js")}" defer></script>'
+
+
+def test_countdown_script_is_a_static_file() -> None:
+    assert finders.find('js/countdown.js')
+
+
+def test_page_loads_the_countdown_script_for_a_live_hold(
+    client: Client,
+    make_reservation: MakeReservation,
+    attendee: User,
+    event: Event,
+) -> None:
+    make_reservation(event=event, user=attendee)
+    client.force_login(attendee)
+
+    assertInHTML(countdown_script(), page(client, event))
+
+
+@pytest.mark.parametrize('reservation', ['none', 'confirmed', 'hold-expired'])
+def test_page_loads_no_countdown_script_without_a_live_hold(
+    client: Client,
+    make_reservation: MakeReservation,
+    attendee: User,
+    event: Event,
+    reservation: str,
+) -> None:
+    if reservation == 'confirmed':
+        make_reservation(event=event, user=attendee, status=Reservation.Status.CONFIRMED)
+    elif reservation == 'hold-expired':
+        make_reservation(event=event, user=attendee, expires_at=timezone.now() - timedelta(minutes=1))
+    client.force_login(attendee)
+
+    html = page(client, event)
+
+    assert 'countdown.js' not in html
+    assert 'role="timer"' not in html
+
+
+def test_browser_does_not_store_the_page_while_a_hold_is_running(
+    client: Client,
+    make_reservation: MakeReservation,
+    attendee: User,
+    event: Event,
+) -> None:
+    # A copy it kept, such as the one it shows on Back, would start the countdown again from the old count.
+    make_reservation(event=event, user=attendee)
+    client.force_login(attendee)
+
+    response = client.get(detail_url(event))
+
+    assert 'no-store' in response['Cache-Control']
+
+
+@pytest.mark.parametrize('reservation', ['visitor', 'none', 'confirmed', 'hold-expired'])
+def test_browser_may_store_the_page_without_a_running_hold(
+    client: Client,
+    make_reservation: MakeReservation,
+    attendee: User,
+    event: Event,
+    reservation: str,
+) -> None:
+    if reservation == 'confirmed':
+        make_reservation(event=event, user=attendee, status=Reservation.Status.CONFIRMED)
+    elif reservation == 'hold-expired':
+        make_reservation(event=event, user=attendee, expires_at=timezone.now() - timedelta(minutes=1))
+    if reservation != 'visitor':
+        client.force_login(attendee)
+
+    response = client.get(detail_url(event))
+
+    assert response.status_code == 200
+    assert 'no-store' not in response.get('Cache-Control', '')
 
 
 def test_attendee_sees_their_hold_has_expired(
@@ -510,6 +621,7 @@ def test_attendee_sees_their_hold_has_expired(
         section,
     )
     assert "We're holding" not in section
+    assert 'Time left' not in section
     assert '<form' not in section
 
 

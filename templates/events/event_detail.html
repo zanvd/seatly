@@ -1,6 +1,13 @@
 {% extends 'base.html' %}
+{% load static %}
 
 {% block title %}{{ event.title }} · Seatly{% endblock %}
+
+{% block head %}
+{% if booking.hold_seconds_left %}
+<script src="{% static 'js/countdown.js' %}" defer></script>
+{% endif %}
+{% endblock %}
 
 {% block content %}
 <article class="event">
