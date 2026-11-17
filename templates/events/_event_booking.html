@@ -18,8 +18,8 @@
         to {% if booking.seats_left %}reserve a seat{% else %}join the waitlist{% endif %}.
     </p>
     {% elif booking.action == 'reservation' %}
-    {% with expires_at=booking.reservation.expires_at %}
-    {% if booking.reservation.status == 'confirmed' %}
+    {% with reservation=booking.reservation expires_at=booking.reservation.expires_at %}
+    {% if reservation.status == 'confirmed' %}
     <p>Your seat is confirmed.</p>
     {% elif booking.hold_expired %}
     <p>Your hold on a seat expired at <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'H:i' }}</time>.</p>
@@ -27,10 +27,24 @@
     <p>
         We're holding a seat for you until <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'H:i' }}</time>.
     </p>
-    {# static/js/countdown.js counts it down, and reloads the page at 0:00 to show the hold has expired. #}
+    {# static/js/countdown.js counts it down, and reloads the page at 0:00 to show the hold has expired, or for one #}
+    {# that ends as the event starts (see reserve()), that the event has started. #}
     <p class="hold-countdown">
         Time left: <span role="timer" data-seconds-left="{{ booking.hold_seconds_left }}">{{ booking.hold_time_left }}</span>
     </p>
+    {% endif %}
+    {# None for an expired hold: it can't be confirmed, and its seat is no longer the user's to cancel. #}
+    {% if not booking.hold_expired %}
+    <div class="confirm-actions">
+        {% if reservation.status == 'held' %}
+        <form method="post" action="{% url 'events:reservation_confirm' reservation.pk %}">
+            {% csrf_token %}
+            <button type="submit">Confirm my seat</button>
+        </form>
+        {% endif %}
+        {# A link to a page that asks to confirm, as cancelling can't be undone. #}
+        <a href="{% url 'events:reservation_cancel' reservation.pk %}">Cancel reservation</a>
+    </div>
     {% endif %}
     {% endwith %}
     {% elif booking.action == 'waitlist_spot' %}

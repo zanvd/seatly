@@ -112,6 +112,30 @@ def test_event_page_shows_the_message_and_the_countdown(
     assertInHTML('<p class="event-seats">1 of 2 left</p>', html)
 
 
+def test_hold_made_shortly_before_the_event_starts_ends_as_it_starts(
+    client: Client,
+    settings: Settings,
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    owner: User,
+    attendee: User,
+) -> None:
+    # From then on the hold can't be confirmed, so the page counts down to the start rather than past it.
+    settings.SEAT_HOLD_MINUTES = 10
+    event = make_event(organizer=owner, capacity=2, starts_at=frozen_now + timedelta(minutes=3), status=PUBLISHED)
+    client.force_login(attendee)
+
+    response = client.post(reserve_url(event), follow=True)
+
+    html = response.content.decode()
+    assertInHTML('<div class="message message-success" role="status">Seat held until the event starts.</div>', html)
+    assertInHTML(
+        '<p class="hold-countdown">Time left: <span role="timer" data-seconds-left="180">3:00</span></p>',
+        booking_section(html),
+    )
+    assert Reservation.objects.get().expires_at == event.starts_at
+
+
 def test_reserving_takes_the_attendee_off_the_waitlist(
     client: Client,
     make_waitlist_entry: MakeWaitlistEntry,

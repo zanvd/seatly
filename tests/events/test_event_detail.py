@@ -62,6 +62,14 @@ def edit_url(event: Event) -> str:
     return reverse('events:event_edit', args=[event.slug])
 
 
+def confirm_url(reservation: Reservation) -> str:
+    return reverse('events:reservation_confirm', args=[reservation.pk])
+
+
+def cancel_url(reservation: Reservation) -> str:
+    return reverse('events:reservation_cancel', args=[reservation.pk])
+
+
 def page(client: Client, event: Event) -> str:
     response = client.get(detail_url(event))
     assert response.status_code == 200
@@ -496,7 +504,12 @@ def test_attendee_sees_their_held_reservation(
         '<p class="hold-countdown">Time left: <span role="timer" data-seconds-left="600">10:00</span></p>',
         section,
     )
-    assert '<form' not in section
+    assert f'<form method="post" action="{confirm_url(reservation)}">' in section
+    assert section.count('name="csrfmiddlewaretoken"') == 1
+    assertInHTML('<button type="submit">Confirm my seat</button>', section)
+    # A link, to a page that asks to confirm first.
+    assertInHTML(f'<a href="{cancel_url(reservation)}">Cancel reservation</a>', section)
+    assert 'Reserve' not in section
 
 
 @pytest.mark.parametrize(
@@ -622,7 +635,9 @@ def test_attendee_sees_their_hold_has_expired(
     )
     assert "We're holding" not in section
     assert 'Time left' not in section
+    # It can be neither confirmed nor cancelled.
     assert '<form' not in section
+    assert 'Cancel reservation' not in section
 
 
 def test_attendee_sees_their_confirmed_reservation(
@@ -631,13 +646,16 @@ def test_attendee_sees_their_confirmed_reservation(
     attendee: User,
     event: Event,
 ) -> None:
-    make_reservation(event=event, user=attendee, status=Reservation.Status.CONFIRMED)
+    reservation = make_reservation(event=event, user=attendee, status=Reservation.Status.CONFIRMED)
     client.force_login(attendee)
 
     section = booking_section(page(client, event))
 
     assertInHTML('<p>Your seat is confirmed.</p>', section)
+    # They can still cancel it, but there's nothing left to confirm.
     assert '<form' not in section
+    assertInHTML(f'<a href="{cancel_url(reservation)}">Cancel reservation</a>', section)
+    assert 'Confirm' not in section
 
 
 @pytest.mark.parametrize('status', [Reservation.Status.CANCELLED, Reservation.Status.EXPIRED])

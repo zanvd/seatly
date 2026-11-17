@@ -10,7 +10,7 @@ from django.core.paginator import Page, Paginator
 from django.db import transaction
 from django.db.models import Q, QuerySet
 from django.http import Http404, HttpRequest, HttpResponse, HttpResponseBase, HttpResponseRedirect
-from django.shortcuts import get_object_or_404, redirect
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.cache import add_never_cache_headers
 from django.utils.decorators import method_decorator
@@ -25,16 +25,22 @@ from accounts.models import User
 
 from .booking import get_booking
 from .forms import EventFilterForm, EventForm
-from .models import Event, WaitlistEntry
+from .models import Event, Reservation, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
 from .permissions import EventOwnerRequiredMixin, can_edit_event, can_manage_event, can_view_event, own_or_not_draft
 from .services import (
     AlreadyReserved,
     EventFull,
     EventNotOpen,
+    EventStarted,
+    HoldExpired,
+    InvalidTransition,
     affected_attendees,
+    cancel,
     cancel_event,
+    confirm,
     is_cancellable,
+    is_reservation_cancellable,
     publish_event,
     reserve,
 )
@@ -280,7 +286,7 @@ class EventReserveView(LoginRequiredMixin, View):
             # Only the owner gets here, after leaving the organizers group: their draft's page is a 404 too.
             raise event_not_found()
         try:
-            reserve(user, event)
+            reservation = reserve(user, event)
         except Event.DoesNotExist:
             # Deleted since it was looked up, such as in the admin.
             raise event_not_found() from None
@@ -297,7 +303,116 @@ class EventReserveView(LoginRequiredMixin, View):
             # A draft, or an event cancelled or started since its page was shown. The event's page says which.
             messages.error(request, "This event can't be reserved.")
         else:
-            minutes = settings.SEAT_HOLD_MINUTES
-            message = ngettext('Seat held for %(count)d minute.', 'Seat held for %(count)d minutes.', minutes)
-            messages.success(request, message % {'count': minutes})
+            if reservation.expires_at == reservation.event.starts_at:
+                # No later than SEAT_HOLD_MINUTES, so the hold ends then (see reserve()). The page counts it down.
+                messages.success(request, 'Seat held until the event starts.')
+            else:
+                minutes = settings.SEAT_HOLD_MINUTES
+                message = ngettext('Seat held for %(count)d minute.', 'Seat held for %(count)d minutes.', minutes)
+                messages.success(request, message % {'count': minutes})
+        return redirect('events:event_detail', event.slug)
+
+
+def reservation_not_found() -> Http404:
+    # get_object_or_404()'s own message, so a reservation deleted after its lookup reads like a missing one.
+    return Http404(f'No {Reservation._meta.object_name} matches the given query.')
+
+
+STARTED_MESSAGE: Final = "This event has already started, so your reservation can't be changed."
+EXPIRED_HOLD_MESSAGE: Final = 'Sorry, your hold expired before you confirmed it, so the seat is no longer yours.'
+
+
+# Logged in by LoginRequiredMixin, not LoginRequiredMiddleware, so each view picks where a visitor goes to log in
+# (see their handle_no_permission()).
+@method_decorator(login_not_required, name='dispatch')
+class OwnReservationView(LoginRequiredMixin, View):
+    """A change the user makes to their own reservation, which then goes back to its event's page.
+
+    Anyone else's reservation is a 404, the same as a missing one, so its pk tells nobody that it exists.
+    """
+
+    def get_reservation(self, pk: int) -> Reservation:
+        # LoginRequiredMixin lets only a logged-in user through.
+        user = cast('User', self.request.user)
+        return get_object_or_404(Reservation.objects.filter(user=user).select_related('event'), pk=pk)
+
+
+class ReservationConfirmView(OwnReservationView):
+    """Confirm the user's hold, if it hasn't expired (see confirm()). POST only."""
+
+    http_method_names = ['post']
+
+    def handle_no_permission(self) -> HttpResponseRedirect:
+        # Not back to this URL, which only takes a POST, nor to the event's page: finding the event would mean looking
+        # the reservation up, and a visitor could then tell which pks exist.
+        return redirect(settings.LOGIN_URL)
+
+    def post(self, request: HttpRequest, pk: int) -> HttpResponse:
+        reservation = self.get_reservation(pk)
+        # Read now: confirm() refreshes the reservation, which drops the event cached on it.
+        event = reservation.event
+        try:
+            confirm(reservation)
+        except Reservation.DoesNotExist, Event.DoesNotExist:
+            # Deleted since it was looked up, such as in the admin.
+            raise reservation_not_found() from None
+        except EventStarted:
+            # Such as from a page left open: the event's page offers no actions once it has started.
+            messages.error(request, STARTED_MESSAGE)
+        except HoldExpired:
+            # Marked expired by confirm() if the expiry job hadn't done it yet, so the event's page shows the seat free.
+            messages.error(request, EXPIRED_HOLD_MESSAGE)
+        except InvalidTransition:
+            # confirm() has refreshed the reservation, so this goes by its stored status.
+            if reservation.status == Reservation.Status.CONFIRMED:
+                # Such as from a second click on the button.
+                messages.info(request, 'Your seat is already confirmed.')
+            else:
+                messages.error(request, "This reservation was cancelled, so it can't be confirmed.")
+        else:
+            messages.success(request, "Seat confirmed. We're emailing you a confirmation.")
+        return redirect('events:event_detail', event.slug)
+
+
+class ReservationCancelView(OwnReservationView):
+    """Cancel the user's held or confirmed reservation, which gives its seat to the waitlist (see cancel()).
+
+    A GET asks to confirm, as cancelling can't be undone, and a POST cancels, then goes back to the event's page.
+    """
+
+    # HEAD and OPTIONS too, as for a TemplateView, such as EventCancelView's page.
+    http_method_names = ['get', 'post', 'head', 'options']
+    template_name = 'events/reservation_cancel.html'
+
+    def handle_no_permission(self) -> HttpResponseRedirect:
+        # Back here after logging in: a GET of this URL asks to confirm, and coming back needs no lookup.
+        return redirect_to_login(self.request.path)
+
+    def get(self, request: HttpRequest, pk: int) -> HttpResponse:
+        reservation = self.get_reservation(pk)
+        if not is_reservation_cancellable(reservation):
+            # Nothing to confirm: the event's page says it has started, or shows the reservation is no longer active.
+            return redirect('events:event_detail', reservation.event.slug)
+        return render(request, self.template_name, {'reservation': reservation, 'event': reservation.event})
+
+    def post(self, request: HttpRequest, pk: int) -> HttpResponse:
+        reservation = self.get_reservation(pk)
+        # Read now: cancel() refreshes the reservation, which drops the event cached on it.
+        event = reservation.event
+        try:
+            cancel(reservation)
+        except Reservation.DoesNotExist, Event.DoesNotExist:
+            # Deleted since it was looked up, such as in the admin.
+            raise reservation_not_found() from None
+        except EventStarted:
+            # Such as from a page left open: the event's page offers no actions once it has started.
+            messages.error(request, STARTED_MESSAGE)
+        except HoldExpired:
+            # Marked expired by cancel() if the expiry job hadn't done it yet. Its seat is free either way.
+            messages.info(request, 'Your hold had already expired, so there was nothing to cancel.')
+        except InvalidTransition:
+            # Such as from a second click on the button.
+            messages.info(request, 'This reservation was already cancelled.')
+        else:
+            messages.success(request, 'Reservation cancelled.')
         return redirect('events:event_detail', event.slug)

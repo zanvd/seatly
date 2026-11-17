@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+
+{% block title %}Cancel your reservation · Seatly{% endblock %}
+
+{% block content %}
+<header class="page-header">
+    <h1>Cancel your reservation for {{ event.title }}?</h1>
+</header>
+<p>
+    {% if reservation.status == 'confirmed' %}Your confirmed seat{% else %}The seat we're holding for you{% endif %}
+    goes to someone else. You can't undo this: you'd have to reserve again, if there's a seat left.
+</p>
+<form class="confirm-actions" method="post" action="{% url 'events:reservation_cancel' reservation.pk %}">
+    {% csrf_token %}
+    <button type="submit">Cancel reservation</button>
+    <a href="{% url 'events:event_detail' event.slug %}">Keep it</a>
+</form>
+{% endblock %}

@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Collection, Mapping
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Final
 
 from django.conf import settings
@@ -23,6 +23,7 @@ from .models.reservation import ACTIVE_UNIQUE_CONSTRAINT, ReservationStatus
 logger = logging.getLogger(__name__)
 
 CANCELLED_EMAIL_TEMPLATE = 'events/emails/event_cancelled.txt'
+CONFIRMED_EMAIL_TEMPLATE = 'events/emails/reservation_confirmed.txt'
 
 
 def publish_event(event: Event) -> bool:
@@ -111,8 +112,7 @@ def send_cancelled_emails(event: Event, attendees: list[User]) -> None:
 
     Sent synchronously for now: the Celery tasks for emails move it to the background.
     """
-    # Django rejects a newline in a header, and nothing stops a title from having one.
-    subject = ' '.join(f'Cancelled: {event.title}'.splitlines())
+    subject = _email_subject('Cancelled', event)
     mailer = mailers.default
     try:
         for user in attendees:
@@ -129,6 +129,14 @@ def send_cancelled_emails(event: Event, attendees: list[User]) -> None:
                 _close_quietly(mailer)
     finally:
         _close_quietly(mailer)
+
+
+def _email_subject(prefix: str, event: Event) -> str:
+    """'<prefix>: <event title>', on one line.
+
+    Django rejects a newline in a header, and nothing stops a title from having one.
+    """
+    return ' '.join(f'{prefix}: {event.title}'.splitlines())
 
 
 def _close_quietly(mailer: BaseEmailBackend) -> None:
@@ -156,8 +164,12 @@ class AlreadyReserved(ReservationError):
     """The user already has a held or confirmed reservation for the event."""
 
 
+class EventStarted(ReservationError):
+    """The event has started, so its reservations can no longer be confirmed or cancelled."""
+
+
 class HoldExpired(ReservationError):
-    """The hold reached its expires_at before it was confirmed, and its seat is gone."""
+    """The hold reached its expires_at before it was confirmed or cancelled, and its seat is gone."""
 
 
 class InvalidTransition(ReservationError):
@@ -182,8 +194,9 @@ def reserve(user: User, event: Event) -> Reservation:
     published and hasn't started, EventFull if every seat is held or confirmed, and AlreadyReserved if the user has a
     held or confirmed reservation for it, even when it's full. Raises Event.DoesNotExist if the event has been deleted.
 
-    A hold past its expires_at still takes its seat until it's marked expired. A user on the event's waitlist leaves it
-    once they have the seat, in the same transaction.
+    The hold ends when the event starts if that's sooner: from then on it can't be confirmed (see confirm()), so a
+    longer one would count down past the point it could be used. A hold past its expires_at still takes its seat until
+    it's marked expired. A user on the event's waitlist leaves it once they have the seat, in the same transaction.
     """
     with transaction.atomic():
         locked = Event.objects.select_for_update().get(pk=event.pk)
@@ -202,7 +215,7 @@ def reserve(user: User, event: Event) -> Reservation:
                 event=locked,
                 user=user,
                 status=Reservation.Status.HELD,
-                expires_at=now + timedelta(minutes=settings.SEAT_HOLD_MINUTES),
+                expires_at=min(now + timedelta(minutes=settings.SEAT_HOLD_MINUTES), locked.starts_at),
             )
         except IntegrityError as exc:
             if violates(exc, ACTIVE_UNIQUE_CONSTRAINT):
@@ -214,43 +227,94 @@ def reserve(user: User, event: Event) -> Reservation:
 
 
 def confirm(reservation: Reservation) -> None:
-    """Confirm a hold before its expires_at, setting confirmed_at.
+    """Confirm a hold before its expires_at, setting confirmed_at, and once that has committed, email the user.
 
-    At or after its expires_at, the hold is marked expired, its seat goes to the waitlist, and once that has committed
-    HoldExpired is raised. HoldExpired is raised too for a hold already marked expired, and InvalidTransition for a
-    reservation that is confirmed or cancelled. The reservation passed in is refreshed from the stored row either way.
-    Raises Reservation.DoesNotExist if the reservation has been deleted.
+    Raises EventStarted, changing nothing, once the reservation's event has started: its page offers no actions then.
+    Otherwise, at or after its expires_at, the hold is marked expired, its seat goes to the waitlist, and once that has
+    committed HoldExpired is raised. HoldExpired is raised too for a hold already marked expired, and InvalidTransition
+    for a reservation that is confirmed or cancelled. The reservation passed in is refreshed from the stored row either
+    way. Raises Reservation.DoesNotExist if the reservation has been deleted.
 
     Durable: a caller's transaction would otherwise hold the expiry back, and roll it back when HoldExpired passes
     through it. So it can't be called inside one, and raises RuntimeError there.
     """
     with transaction.atomic(durable=True):
         event = _lock(reservation)
-        if reservation.status == Reservation.Status.EXPIRED:
-            raise HoldExpired(f'The hold on reservation {reservation.pk} has expired.')
         now = timezone.now()
-        expires_at = reservation.expires_at  # set for every hold, by a check constraint
-        expired = reservation.status == Reservation.Status.HELD and expires_at is not None and expires_at <= now
-        if expired:
-            _move(reservation, Reservation.Status.EXPIRED)
-            promote_waitlist(event)
-        else:
+        _check_not_started(event, reservation, now)
+        expired = _expire_if_due(reservation, event, now)
+        if not expired:
             _move(reservation, Reservation.Status.CONFIRMED, confirmed_at=now)
+            user = reservation.user
+
+            # A named function rather than a partial: a callback that raises is logged by its __qualname__, and a
+            # partial has none, so the log line would name the user.
+            def send_email() -> None:
+                send_confirmed_email(event, user)
+
+            # Robust: the confirmation has committed by then, so an error is logged rather than raised. Raised, it would
+            # turn the user's confirmation into a 500 page. send_confirmed_email() handles mail errors itself; this is
+            # for anything else.
+            transaction.on_commit(send_email, robust=True)
     # Outside the block: raised inside it, the exception would roll the expiry back.
     if expired:
         raise HoldExpired(f'The hold on reservation {reservation.pk} has expired.')
 
 
+def send_confirmed_email(event: Event, user: User) -> None:
+    """Email the user that their seat at the event is confirmed.
+
+    An error is logged with the user's and event's pks rather than raised, as a record of whom to email again: the
+    confirmation has committed by then.
+
+    Sent synchronously for now: the Celery tasks for emails move it to the background.
+    """
+    try:
+        body = render_to_string(CONFIRMED_EMAIL_TEMPLATE, {'event': event, 'user': user})
+        message = EmailMessage(subject=_email_subject('Seat confirmed', event), body=body, to=[user.email])
+        # Opens a connection and closes it again, even when sending fails.
+        mailers.default.send_messages([message])
+    except Exception:
+        logger.exception('Could not email user %s that their seat at event %s is confirmed.', user.pk, event.pk)
+
+
+def is_reservation_cancellable(reservation: Reservation) -> bool:
+    """Whether cancel() would cancel the reservation as the instance and its event have it.
+
+    That is a confirmed reservation or a hold before its expires_at, for an event that hasn't started.
+    """
+    now = timezone.now()
+    if reservation.event.starts_at <= now:
+        return False
+    if reservation.status == Reservation.Status.CONFIRMED:
+        return True
+    expires_at = reservation.expires_at  # set for every hold, by a check constraint
+    return reservation.status == Reservation.Status.HELD and expires_at is not None and expires_at > now
+
+
 def cancel(reservation: Reservation) -> None:
     """Cancel a held or confirmed reservation, and give its seat to the waitlist.
 
-    Raises InvalidTransition for a reservation that is already cancelled or expired. The reservation passed in is
-    refreshed from the stored row either way. Raises Reservation.DoesNotExist if the reservation has been deleted.
+    Raises EventStarted, changing nothing, once the reservation's event has started: a confirmed reservation then
+    records who came, and the page offers no actions. Otherwise, a hold at or after its expires_at is marked expired
+    instead, as confirm() marks it, its seat still goes to the waitlist, and once that has committed HoldExpired is
+    raised. HoldExpired is raised too for a hold already marked expired, and InvalidTransition for a reservation that
+    is already cancelled. The reservation passed in is refreshed from the stored row either way. Raises
+    Reservation.DoesNotExist if the reservation has been deleted.
+
+    Durable, as confirm() is and for the same reason, so it raises RuntimeError inside a transaction.
     """
-    with transaction.atomic():
+    with transaction.atomic(durable=True):
         event = _lock(reservation)
-        _move(reservation, Reservation.Status.CANCELLED)
-        promote_waitlist(event)
+        now = timezone.now()
+        _check_not_started(event, reservation, now)
+        expired = _expire_if_due(reservation, event, now)
+        if not expired:
+            _move(reservation, Reservation.Status.CANCELLED)
+            promote_waitlist(event)
+    # Outside the block: raised inside it, the exception would roll the expiry back.
+    if expired:
+        raise HoldExpired(f'The hold on reservation {reservation.pk} has expired.')
 
 
 def promote_waitlist(event: Event) -> None:
@@ -272,6 +336,28 @@ def _lock(reservation: Reservation) -> Event:
     event = Event.objects.select_for_update().get(pk=reservation.event_id)
     reservation.refresh_from_db(from_queryset=Reservation.objects.select_for_update())
     return event
+
+
+def _check_not_started(event: Event, reservation: Reservation, now: datetime) -> None:
+    """Raise EventStarted if the event, locked by _lock(), has started: as reserve() and the event's page count it."""
+    if event.starts_at <= now:
+        raise EventStarted(f'Event {event.pk} has started, so reservation {reservation.pk} can no longer change.')
+
+
+def _expire_if_due(reservation: Reservation, event: Event, now: datetime) -> bool:
+    """Whether the reservation, locked by _lock(), is an expired hold.
+
+    A hold at or after its expires_at that the expiry job hasn't marked yet is marked expired here, and its seat goes to
+    the waitlist, as the job would. The caller then raises HoldExpired once its transaction has committed.
+    """
+    if reservation.status == Reservation.Status.EXPIRED:
+        return True
+    expires_at = reservation.expires_at  # set for every hold, by a check constraint
+    if reservation.status != Reservation.Status.HELD or expires_at is None or expires_at > now:
+        return False
+    _move(reservation, Reservation.Status.EXPIRED)
+    promote_waitlist(event)
+    return True
 
 
 def _move(reservation: Reservation, to: ReservationStatus, **fields: Any) -> None:

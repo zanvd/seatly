@@ -20,14 +20,17 @@ from events.services import (
     AlreadyReserved,
     EventFull,
     EventNotOpen,
+    EventStarted,
     HoldExpired,
     InvalidTransition,
+    ReservationError,
     affected_attendees,
     cancel,
     cancel_event,
     confirm,
     count_cancellation_emails,
     is_cancellable,
+    is_reservation_cancellable,
     publish_event,
     reserve,
 )
@@ -634,6 +637,22 @@ def test_reserve_holds_a_seat_for_seat_hold_minutes(
     assert stored.confirmed_at is None
 
 
+def test_reserve_holds_a_seat_only_until_the_event_starts_if_that_is_sooner(
+    settings: Settings,
+    frozen_now: datetime,
+    make_user: MakeUser,
+    make_event: MakeEvent,
+) -> None:
+    # It can't be confirmed from then on, so a longer hold would count down past the point it could be used.
+    settings.SEAT_HOLD_MINUTES = 10
+    event = make_event(starts_at=frozen_now + timedelta(minutes=3), status=PUBLISHED)
+
+    reservation = reserve(make_user(), event)
+
+    assert reservation.expires_at == event.starts_at
+    assert Reservation.objects.get().expires_at == event.starts_at
+
+
 def test_reserving_the_last_seat_succeeds_once_and_fails_for_the_next_user(
     make_user: MakeUser,
     make_event: MakeEvent,
@@ -906,6 +925,159 @@ def test_confirm_refuses_to_run_inside_a_transaction(frozen_now: datetime, make_
     assert stored_status(reservation) == HELD
 
 
+# The confirmation email
+
+
+def test_confirm_emails_the_user_only_once_it_commits(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_reservation: MakeReservation,
+    event: Event,
+) -> None:
+    reservation = make_reservation(event=event)
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        confirm(reservation)
+        assert mailoutbox == []
+
+    assert len(callbacks) == 1
+    assert mailoutbox == []
+
+
+def test_confirmation_email(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    settings: Settings,
+    make_user: MakeUser,
+    make_reservation: MakeReservation,
+    event: Event,
+) -> None:
+    reservation = make_reservation(event=event, user=make_user(username='casey'))
+
+    with django_capture_on_commit_callbacks(execute=True):
+        confirm(reservation)
+
+    [message] = mailoutbox
+    assert message.subject == 'Seat confirmed: Jazz Night'
+    assert message.to == ['casey@example.com']
+    assert message.from_email == settings.DEFAULT_FROM_EMAIL
+    starts_at = dateformat.format(timezone.localtime(event.starts_at), 'D j M Y, H:i')
+    assert message.body == (
+        'Hi casey,\n'
+        '\n'
+        f'Your seat at Jazz Night, on {starts_at} at The Blue Room, is confirmed.\n'
+        '\n'
+        "If you can't make it after all, please cancel your reservation on the event's page, so someone else can have "
+        'the seat.\n'
+        '\n'
+        'The Seatly team\n'
+    )
+
+
+def test_confirmation_email_is_plain_text(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    event = make_event(title='Rock & Roll <Live>', venue="Jo's Bar", status=PUBLISHED)
+    reservation = make_reservation(event=event)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        confirm(reservation)
+
+    [message] = mailoutbox
+    assert message.subject == 'Seat confirmed: Rock & Roll <Live>'
+    assert 'Your seat at Rock & Roll <Live>, on ' in message.body
+    assert " at Jo's Bar, " in message.body
+
+
+def test_confirmation_email_subject_has_no_line_breaks(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    # Django rejects a header with a line break in it, and nothing stops a title from having one.
+    event = make_event(title='Jazz\r\nNight', status=PUBLISHED)
+    reservation = make_reservation(event=event)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        confirm(reservation)
+
+    [message] = mailoutbox
+    assert message.subject == 'Seat confirmed: Jazz Night'
+
+
+@pytest.mark.parametrize('status', [HELD, EXPIRED, CONFIRMED, RESERVATION_CANCELLED])
+def test_confirm_that_fails_queues_no_email(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    make_reservation: MakeReservation,
+    status: str,
+) -> None:
+    # The hold is past its expires_at, so confirm() marks it expired instead.
+    expires_at = timezone.now() - timedelta(minutes=1) if status == HELD else None
+    reservation = make_reservation(status=status, expires_at=expires_at)
+
+    with django_capture_on_commit_callbacks() as callbacks, pytest.raises((HoldExpired, InvalidTransition)):
+        confirm(reservation)
+
+    assert callbacks == []
+
+
+def test_failed_confirmation_email_is_logged_and_the_seat_stays_confirmed(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    make_user: MakeUser,
+    make_reservation: MakeReservation,
+    event: Event,
+) -> None:
+    def disconnect(self: locmem.EmailBackend, messages: Sequence[EmailMessage]) -> int:
+        raise SMTPServerDisconnected('Connection unexpectedly closed')
+
+    monkeypatch.setattr(locmem.EmailBackend, 'send_messages', disconnect)
+    user = make_user()
+    reservation = make_reservation(event=event, user=user)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        confirm(reservation)
+
+    assert stored_status(reservation) == CONFIRMED
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # Not a django logger, which drops errors with DEBUG off and no LOGGING setting.
+    assert record.name == 'events.services'
+    # The pks say whom to email again, and about what.
+    assert record.getMessage() == f'Could not email user {user.pk} that their seat at event {event.pk} is confirmed.'
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], SMTPServerDisconnected)
+
+
+def test_error_in_the_confirmation_email_callback_is_logged_without_naming_the_user(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    make_user: MakeUser,
+    make_reservation: MakeReservation,
+    event: Event,
+) -> None:
+    reservation = make_reservation(event=event, user=make_user(username='casey'))
+
+    def fail(event: Event, user: User) -> None:
+        raise RuntimeError('no mailer configured')
+
+    monkeypatch.setattr(services, 'send_confirmed_email', fail)
+
+    # The confirmation has committed by then, so it still counts.
+    with django_capture_on_commit_callbacks(execute=True):
+        confirm(reservation)
+
+    assert stored_status(reservation) == CONFIRMED
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage() == 'Error calling confirm.<locals>.send_email in on_commit() (no mailer configured).'
+    assert 'casey' not in caplog.text
+
+
 # cancel()
 
 
@@ -939,20 +1111,64 @@ def test_cancel_gives_the_seat_to_the_waitlist(
     assert promotions == [(event, 1)]
 
 
-@pytest.mark.parametrize('status', [RESERVATION_CANCELLED, EXPIRED])
-def test_cancel_rejects_cancelled_and_expired_reservations(
+def test_cancel_rejects_cancelled_reservations(
     make_reservation: MakeReservation,
     promotions: list[tuple[Event, int]],
-    status: str,
 ) -> None:
-    reservation = make_reservation(status=status)
+    reservation = make_reservation(status=RESERVATION_CANCELLED)
 
     with pytest.raises(InvalidTransition) as exc_info:
         cancel(reservation)
 
-    assert str(exc_info.value) == f'Reservation {reservation.pk} cannot go from {status} to cancelled.'
-    assert stored_status(reservation) == status
+    assert str(exc_info.value) == f'Reservation {reservation.pk} cannot go from cancelled to cancelled.'
+    assert stored_status(reservation) == RESERVATION_CANCELLED
     assert promotions == []
+
+
+@pytest.mark.parametrize('expired_for', [timedelta(0), timedelta(minutes=1)], ids=['at-expires-at', 'after'])
+def test_cancelling_after_expires_at_raises_hold_expired_and_leaves_the_hold_expired(
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+    expired_for: timedelta,
+) -> None:
+    # The expiry job hasn't marked it yet. Cancelled, it would read as the user's choice rather than a lapsed hold.
+    event = make_event(capacity=1, status=PUBLISHED)
+    reservation = make_reservation(event=event, expires_at=frozen_now - expired_for)
+
+    with pytest.raises(HoldExpired):
+        cancel(reservation)
+
+    assert reservation.status == EXPIRED
+    # As for confirm(): under pytest-django this shows the raise comes after the atomic block, not that it commits.
+    assert stored_status(reservation) == EXPIRED
+    # Once, with the seat already freed.
+    assert promotions == [(event, 1)]
+
+
+def test_cancelling_a_hold_already_marked_expired_raises_hold_expired(
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+) -> None:
+    # Marked by the expiry job, which gave its seat to the waitlist then.
+    reservation = make_reservation(status=EXPIRED)
+
+    with pytest.raises(HoldExpired):
+        cancel(reservation)
+
+    assert stored_status(reservation) == EXPIRED
+    assert promotions == []
+
+
+def test_cancel_refuses_to_run_inside_a_transaction(frozen_now: datetime, make_reservation: MakeReservation) -> None:
+    # The caller's transaction would roll the expiry back as HoldExpired passed through it.
+    reservation = make_reservation(expires_at=frozen_now)
+
+    with pytest.raises(RuntimeError, match='durable'), transaction.atomic():
+        cancel(reservation)
+
+    assert stored_status(reservation) == HELD
 
 
 def test_invalid_transition_survives_pickling(make_reservation: MakeReservation) -> None:
@@ -975,7 +1191,7 @@ def test_cancel_goes_by_the_stored_reservation(
     reservation = make_reservation()
     Reservation.objects.filter(pk=reservation.pk).update(status=EXPIRED)
 
-    with pytest.raises(InvalidTransition):
+    with pytest.raises(HoldExpired):
         cancel(reservation)
 
     assert reservation.status == EXPIRED
@@ -995,3 +1211,95 @@ def test_confirm_and_cancel_lock_the_event_then_the_reservation(
         change(reservation)
 
     assert lock_reads(queries)[:2] == ['events_event FOR UPDATE', 'events_reservation FOR UPDATE']
+
+
+@pytest.mark.parametrize('change', [confirm, cancel])
+@pytest.mark.parametrize(
+    ('status', 'starts_in', 'ends_in'),
+    [
+        (HELD, timedelta(0), timedelta(hours=2)),
+        (HELD, -timedelta(hours=1), timedelta(hours=1)),
+        (CONFIRMED, -timedelta(hours=1), timedelta(hours=1)),
+        (CONFIRMED, -timedelta(hours=3), -timedelta(hours=1)),
+    ],
+    ids=['held-starts-now', 'held-under-way', 'confirmed-under-way', 'confirmed-ended'],
+)
+def test_confirm_and_cancel_refuse_once_the_event_has_started(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+    change: Callable[[Reservation], None],
+    status: str,
+    starts_in: timedelta,
+    ends_in: timedelta,
+) -> None:
+    # The event's page offers no actions then, and a confirmed reservation records who came.
+    event = make_event(starts_at=frozen_now + starts_in, ends_at=frozen_now + ends_in, status=PUBLISHED)
+    reservation = make_reservation(event=event, status=status)
+    confirmed_at = reservation.confirmed_at
+
+    with django_capture_on_commit_callbacks() as callbacks, pytest.raises(EventStarted) as exc_info:
+        change(reservation)
+
+    assert str(exc_info.value) == f'Event {event.pk} has started, so reservation {reservation.pk} can no longer change.'
+    stored = Reservation.objects.get(pk=reservation.pk)
+    assert (stored.status, stored.confirmed_at) == (status, confirmed_at)
+    assert promotions == []
+    assert callbacks == []
+
+
+@pytest.mark.parametrize('change', [confirm, cancel])
+def test_hold_past_its_expires_at_is_left_to_the_expiry_job_once_the_event_has_started(
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    promotions: list[tuple[Event, int]],
+    change: Callable[[Reservation], None],
+) -> None:
+    event = make_event(starts_at=frozen_now - timedelta(minutes=5), status=PUBLISHED)
+    reservation = make_reservation(event=event, expires_at=frozen_now - timedelta(minutes=1))
+
+    with pytest.raises(EventStarted):
+        change(reservation)
+
+    assert stored_status(reservation) == HELD
+    assert promotions == []
+
+
+@pytest.mark.parametrize(
+    ('status', 'expires_in', 'starts_in', 'cancellable'),
+    [
+        (HELD, timedelta(microseconds=1), timedelta(days=1), True),
+        (CONFIRMED, None, timedelta(days=1), True),
+        (HELD, timedelta(0), timedelta(days=1), False),
+        (EXPIRED, None, timedelta(days=1), False),
+        (RESERVATION_CANCELLED, None, timedelta(days=1), False),
+        (CONFIRMED, None, timedelta(0), False),
+        (HELD, timedelta(minutes=10), -timedelta(minutes=1), False),
+    ],
+    ids=['held', 'confirmed', 'hold-at-expires-at', 'expired', 'cancelled', 'event-starts-now', 'event-under-way'],
+)
+def test_is_reservation_cancellable_says_whether_cancel_would_cancel(
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+    expires_in: timedelta | None,
+    starts_in: timedelta,
+    cancellable: bool,
+) -> None:
+    event = make_event(starts_at=frozen_now + starts_in, status=PUBLISHED)
+    expires_at = frozen_now + expires_in if expires_in is not None else None
+    reservation = make_reservation(event=event, status=status, expires_at=expires_at)
+
+    assert is_reservation_cancellable(reservation) is cancellable
+
+    # It agrees with cancel() itself.
+    if cancellable:
+        cancel(reservation)
+        assert reservation.status == RESERVATION_CANCELLED
+    else:
+        with pytest.raises(ReservationError):
+            cancel(reservation)

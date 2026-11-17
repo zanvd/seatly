@@ -443,7 +443,8 @@ input[type="radio"] {
     font-variant-numeric: tabular-nums;
 }
 
-/* A confirmation page's button, with the way back beside it. */
+/* A row of actions: a confirmation page's button and its way back, or the booking panel's Confirm my seat and Cancel
+   reservation, which is the link alone once the seat is confirmed. */
 
 .confirm-actions {
     display: flex;
