@@ -12,7 +12,10 @@
 </p>
 <form class="confirm-actions" method="post" action="{% url 'events:reservation_cancel' reservation.pk %}">
     {% csrf_token %}
+    {% if back %}
+    <input type="hidden" name="back" value="{{ back }}">
+    {% endif %}
     <button type="submit">Cancel reservation</button>
-    <a href="{% url 'events:event_detail' event.slug %}">Keep it</a>
+    <a href="{{ back_url }}">Keep it</a>
 </form>
 {% endblock %}

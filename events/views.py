@@ -23,7 +23,7 @@ from django.views.generic import CreateView, DetailView, ListView, TemplateView,
 from accounts.mixins import OrganizerRequiredMixin
 from accounts.models import User
 
-from .booking import get_booking
+from .booking import get_booking, my_reservations, my_waitlist_spots
 from .forms import EventFilterForm, EventForm
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
@@ -321,12 +321,17 @@ def reservation_not_found() -> Http404:
 STARTED_MESSAGE: Final = "This event has already started, so your reservation can't be changed."
 EXPIRED_HOLD_MESSAGE: Final = 'Sorry, your hold expired before you confirmed it, so the seat is no longer yours.'
 
+# The pages other than its event's that a change to a reservation can go back to, by the name a back field gives.
+# Names rather than URLs, so the field can't send anyone to another site.
+BACK_PAGES: Final = {'my_reservations': 'events:my_reservations'}
+
 
 # Logged in by LoginRequiredMixin, not LoginRequiredMiddleware, so each view picks where a visitor goes to log in
 # (see their handle_no_permission()).
 @method_decorator(login_not_required, name='dispatch')
 class OwnReservationView(LoginRequiredMixin, View):
-    """A change the user makes to their own reservation, which then goes back to its event's page.
+    """A change the user makes to their own reservation, which then goes back to its event's page, or to the page its
+    back field names (see back_url()).
 
     Anyone else's reservation is a 404, the same as a missing one, so its pk tells nobody that it exists.
     """
@@ -335,6 +340,20 @@ class OwnReservationView(LoginRequiredMixin, View):
         # LoginRequiredMixin lets only a logged-in user through.
         user = cast('User', self.request.user)
         return get_object_or_404(Reservation.objects.filter(user=user).select_related('event'), pk=pk)
+
+    def back_page(self) -> str:
+        """The page the request's back field names, if it's in BACK_PAGES, else ''.
+
+        A form sends the field with its POST, and a link has it in its query string.
+        """
+        params = self.request.POST if self.request.method == 'POST' else self.request.GET
+        back = params.get('back', '')
+        return back if back in BACK_PAGES else ''
+
+    def back_url(self, event: Event) -> str:
+        """Where the change goes back to: the page back_page() names, else the event's page."""
+        back = self.back_page()
+        return reverse(BACK_PAGES[back]) if back else reverse('events:event_detail', args=[event.slug])
 
 
 class ReservationConfirmView(OwnReservationView):
@@ -360,7 +379,8 @@ class ReservationConfirmView(OwnReservationView):
             # Such as from a page left open: the event's page offers no actions once it has started.
             messages.error(request, STARTED_MESSAGE)
         except HoldExpired:
-            # Marked expired by confirm() if the expiry job hadn't done it yet, so the event's page shows the seat free.
+            # Marked expired by confirm() if the expiry job hadn't done it yet, so the page it goes back to shows it
+            # expired: the event's page, with its seat free, or My reservations.
             messages.error(request, EXPIRED_HOLD_MESSAGE)
         except InvalidTransition:
             # confirm() has refreshed the reservation, so this goes by its stored status.
@@ -371,13 +391,13 @@ class ReservationConfirmView(OwnReservationView):
                 messages.error(request, "This reservation was cancelled, so it can't be confirmed.")
         else:
             messages.success(request, "Seat confirmed. We're emailing you a confirmation.")
-        return redirect('events:event_detail', event.slug)
+        return redirect(self.back_url(event))
 
 
 class ReservationCancelView(OwnReservationView):
     """Cancel the user's held or confirmed reservation, which gives its seat to the waitlist (see cancel()).
 
-    A GET asks to confirm, as cancelling can't be undone, and a POST cancels, then goes back to the event's page.
+    A GET asks to confirm, as cancelling can't be undone, and a POST cancels, then goes back (see back_url()).
     """
 
     # HEAD and OPTIONS too, as for a TemplateView, such as EventCancelView's page.
@@ -385,15 +405,25 @@ class ReservationCancelView(OwnReservationView):
     template_name = 'events/reservation_cancel.html'
 
     def handle_no_permission(self) -> HttpResponseRedirect:
-        # Back here after logging in: a GET of this URL asks to confirm, and coming back needs no lookup.
-        return redirect_to_login(self.request.path)
+        # Back here after logging in: a GET of this URL asks to confirm, and coming back needs no lookup. With the query
+        # string, so its back field still counts.
+        return redirect_to_login(self.request.get_full_path())
 
     def get(self, request: HttpRequest, pk: int) -> HttpResponse:
         reservation = self.get_reservation(pk)
+        event = reservation.event
         if not is_reservation_cancellable(reservation):
-            # Nothing to confirm: the event's page says it has started, or shows the reservation is no longer active.
-            return redirect('events:event_detail', reservation.event.slug)
-        return render(request, self.template_name, {'reservation': reservation, 'event': reservation.event})
+            # Nothing to confirm, so the event's page, whatever back names: it says the event has started, or shows the
+            # reservation is no longer active.
+            return redirect('events:event_detail', event.slug)
+        context = {
+            'reservation': reservation,
+            'event': event,
+            # The form passes back on, and Keep it goes there.
+            'back': self.back_page(),
+            'back_url': self.back_url(event),
+        }
+        return render(request, self.template_name, context)
 
     def post(self, request: HttpRequest, pk: int) -> HttpResponse:
         reservation = self.get_reservation(pk)
@@ -415,4 +445,27 @@ class ReservationCancelView(OwnReservationView):
             messages.info(request, 'This reservation was already cancelled.')
         else:
             messages.success(request, 'Reservation cancelled.')
-        return redirect('events:event_detail', event.slug)
+        return redirect(self.back_url(event))
+
+
+class MyReservationsView(LoginRequiredMixin, TemplateView):
+    """The user's reservations and waitlist spots for events that haven't started (see my_reservations())."""
+
+    template_name = 'events/my_reservations.html'
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        # LoginRequiredMixin lets only a logged-in user through.
+        user = cast('User', self.request.user)
+        reservations = my_reservations(user)
+        return super().get_context_data(**kwargs) | {
+            'reservations': reservations,
+            'waitlist_spots': my_waitlist_spots(user),
+            'hold_running': any(row.hold_seconds_left for row in reservations),
+        }
+
+    def render_to_response(self, context: dict[str, Any], **response_kwargs: Any) -> HttpResponse:
+        response = super().render_to_response(context, **response_kwargs)
+        if context['hold_running']:
+            # As on the event page: a copy the browser kept would start the countdown again from its old count.
+            add_never_cache_headers(response)
+        return response

@@ -27,7 +27,7 @@
         <ul class="nav-links">
             <li><a href="{% url 'events:event_list' %}">Events</a></li>
             {% if user.is_authenticated %}
-            <li><a href="/me/reservations/">My reservations</a></li>
+            <li><a href="{% url 'events:my_reservations' %}">My reservations</a></li>
             {% if is_organizer %}
             <li><a href="{% url 'events:event_create' %}">New event</a></li>
             <li><a href="/dashboard/">Dashboard</a></li>

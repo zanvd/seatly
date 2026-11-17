@@ -1,0 +1,97 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}My reservations · Seatly{% endblock %}
+
+{% block head %}
+{% if hold_running %}
+<script src="{% static 'js/countdown.js' %}" defer></script>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<header class="page-header">
+    <h1>My reservations</h1>
+    <p class="tagline">Your seats and waitlist spots for upcoming events.</p>
+</header>
+
+<section class="my-reservations" aria-labelledby="reservations-heading">
+    <h2 id="reservations-heading">Reservations</h2>
+    {% if reservations %}
+    <ul class="event-list">
+        {% for row in reservations %}
+        {% with reservation=row.reservation event=row.reservation.event %}
+        <li class="event-card">
+            <h3 id="reservation-{{ reservation.pk }}"><a href="{% url 'events:event_detail' event.slug %}">{{ event.title }}</a></h3>
+            <p class="event-meta">
+                <time datetime="{{ event.starts_at|date:'c' }}">{{ event.starts_at|date:'D j M Y, H:i' }}</time>
+                · {{ event.venue }}
+            </p>
+            <p class="reservation-status reservation-status-{{ row.status }}">{{ row.status_label }}</p>
+            {% if event.status == 'cancelled' %}
+            <p>This event has been cancelled.</p>
+            {% endif %}
+            {% with expires_at=reservation.expires_at %}
+            {% if row.status == 'held' %}
+            <p>We're holding your seat until <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'H:i' }}</time>.</p>
+            {# static/js/countdown.js counts it down, and reloads the page at 0:00 to show the hold has expired, or, for one #}
+            {# that ends as the event starts (see reserve()), to drop the card, as the page lists only upcoming events. #}
+            <p class="hold-countdown">
+                Time left: <span role="timer" data-seconds-left="{{ row.hold_seconds_left }}">{{ row.hold_time_left }}</span>
+            </p>
+            {% elif row.status == 'expired' and expires_at %}
+            {# With the date, as the row stays until the event starts, maybe weeks later. #}
+            <p>Your hold on this seat expired on <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'D j M Y, H:i' }}</time>.</p>
+            {% endif %}
+            {% endwith %}
+            {% if row.can_confirm or row.can_cancel %}
+            {# back brings the user back to this page afterwards, rather than to the event's. #}
+            <div class="reservation-actions">
+                {% if row.can_confirm %}
+                <form method="post" action="{% url 'events:reservation_confirm' reservation.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="back" value="my_reservations">
+                    <button type="submit" aria-describedby="reservation-{{ reservation.pk }}">Confirm</button>
+                </form>
+                {% endif %}
+                {% if row.can_cancel %}
+                {# A link to a page that asks to confirm, as on the event page: cancelling can't be undone. #}
+                <a href="{% url 'events:reservation_cancel' reservation.pk %}?back=my_reservations" aria-describedby="reservation-{{ reservation.pk }}">Cancel reservation</a>
+                {% endif %}
+            </div>
+            {% endif %}
+        </li>
+        {% endwith %}
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p>You have no reservations for upcoming events. <a href="{% url 'events:event_list' %}">Find an event</a>.</p>
+    {% endif %}
+</section>
+
+{% if waitlist_spots %}
+<section class="my-waitlist" aria-labelledby="waitlist-heading">
+    <h2 id="waitlist-heading">Waitlist</h2>
+    <ul class="event-list">
+        {% for spot in waitlist_spots %}
+        {% with event=spot.entry.event %}
+        <li class="event-card">
+            <h3 id="waitlist-{{ spot.entry.pk }}"><a href="{% url 'events:event_detail' event.slug %}">{{ event.title }}</a></h3>
+            <p class="event-meta">
+                <time datetime="{{ event.starts_at|date:'c' }}">{{ event.starts_at|date:'D j M Y, H:i' }}</time>
+                · {{ event.venue }}
+            </p>
+            <p>You're number {{ spot.position }} on the waitlist.</p>
+            <div class="reservation-actions">
+                <form method="post" action="/events/{{ event.slug }}/waitlist/">
+                    {% csrf_token %}
+                    <button type="submit" class="button-secondary" aria-describedby="waitlist-{{ spot.entry.pk }}">Leave</button>
+                </form>
+            </div>
+        </li>
+        {% endwith %}
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from django.contrib.messages import get_messages
@@ -476,6 +477,7 @@ def test_cancel_page_escapes_the_title(
     assert '<b>Jazz</b>' not in html
 
 
+@pytest.mark.parametrize('back', [None, 'my_reservations'], ids=['no-back', 'back'])
 @pytest.mark.parametrize('state', ['cancelled', 'expired', 'hold-past-expires-at', 'event-started'])
 def test_cancel_page_for_a_reservation_that_cannot_be_cancelled_goes_back_to_the_event(
     client: Client,
@@ -485,8 +487,9 @@ def test_cancel_page_for_a_reservation_that_cannot_be_cancelled_goes_back_to_the
     event: Event,
     started: Event,
     state: str,
+    back: str | None,
 ) -> None:
-    # Nothing to confirm: the event's page says why.
+    # Nothing to confirm: the event's page says why, so it goes there even from a page that names itself in back.
     if state == 'cancelled':
         reservation = make_reservation(event=event, user=attendee, status=CANCELLED)
     elif state == 'expired':
@@ -498,12 +501,95 @@ def test_cancel_page_for_a_reservation_that_cannot_be_cancelled_goes_back_to_the
     status = reservation.status
     client.force_login(attendee)
 
-    response = client.get(cancel_url(reservation))
+    response = client.get(cancel_url(reservation), {} if back is None else {'back': back})
 
     assertRedirects(response, detail_url(reservation.event), fetch_redirect_response=False)
     assert flashed(response.wsgi_request) == []
     # A GET changes nothing, not even a hold past its expires_at.
     assert stored(reservation).status == status
+
+
+# Going back to the page named in back
+
+
+def my_reservations_url() -> str:
+    return reverse('events:my_reservations')
+
+
+@pytest.mark.parametrize('action', URLS)
+@pytest.mark.parametrize(
+    ('back', 'to_my_reservations'),
+    [('my_reservations', True), (None, False), ('https://example.com/', False), ('/me/reservations/', False)],
+    ids=['my-reservations', 'none', 'url', 'path'],
+)
+def test_change_goes_back_to_the_page_back_names_else_to_the_event(
+    client: Client,
+    attendee: User,
+    event: Event,
+    hold: Reservation,
+    action: str,
+    back: str | None,
+    to_my_reservations: bool,
+) -> None:
+    # Only a name from a closed set counts, not a URL or path, so the field can't send anyone to another site.
+    client.force_login(attendee)
+
+    response = client.post(URLS[action](hold), {} if back is None else {'back': back})
+
+    expected = my_reservations_url() if to_my_reservations else detail_url(event)
+    assertRedirects(response, expected, fetch_redirect_response=False)
+
+
+def test_refused_change_goes_back_too(
+    client: Client,
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    attendee: User,
+    event: Event,
+) -> None:
+    # Such as confirming a hold that has expired since My reservations was shown, which then shows it as expired.
+    hold = make_reservation(event=event, user=attendee, expires_at=frozen_now)
+    client.force_login(attendee)
+
+    response = client.post(confirm_url(hold), {'back': 'my_reservations'})
+
+    assertRedirects(response, my_reservations_url(), fetch_redirect_response=False)
+    assert flashed(response.wsgi_request) == [EXPIRED_MESSAGE]
+
+
+def test_cancel_page_passes_back_on(client: Client, attendee: User, hold: Reservation) -> None:
+    client.force_login(attendee)
+
+    html = client.get(cancel_url(hold), {'back': 'my_reservations'}).content.decode()
+
+    assertInHTML('<input type="hidden" name="back" value="my_reservations">', html)
+    # Keeping it goes back there too.
+    assertInHTML(f'<a href="{my_reservations_url()}">Keep it</a>', html)
+
+
+@pytest.mark.parametrize('back', ['https://example.com/', '/me/reservations/'], ids=['url', 'path'])
+def test_cancel_page_ignores_a_back_it_does_not_know(
+    client: Client,
+    attendee: User,
+    event: Event,
+    hold: Reservation,
+    back: str,
+) -> None:
+    client.force_login(attendee)
+
+    html = client.get(cancel_url(hold), {'back': back}).content.decode()
+
+    assert 'name="back"' not in html
+    assertInHTML(f'<a href="{detail_url(event)}">Keep it</a>', html)
+
+
+def test_visitor_comes_back_to_the_cancel_page_with_its_back(client: Client, login_url: str, hold: Reservation) -> None:
+    response = client.get(cancel_url(hold), {'back': 'my_reservations'})
+
+    assert response.status_code == 302
+    location = urlsplit(response['Location'])
+    assert location.path == login_url
+    assert parse_qs(location.query) == {'next': [f'{cancel_url(hold)}?back=my_reservations']}
 
 
 # Access

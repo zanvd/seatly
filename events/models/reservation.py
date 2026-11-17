@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Final, Self
 
 from django.conf import settings
@@ -55,8 +56,8 @@ class Reservation(models.Model):
             ),
         ]
         indexes = [
-            # Used by the expiry job (status = held AND expires_at < now). Partial, so it holds only the current holds,
-            # not every reservation ever made.
+            # Used by the expiry job (status = held AND expires_at <= now, as in is_hold_expired()). Partial, so it
+            # holds only the current holds, not every reservation ever made.
             models.Index(
                 fields=['expires_at'],
                 condition=Q(status=ReservationStatus.HELD),
@@ -66,3 +67,12 @@ class Reservation(models.Model):
 
     def __str__(self) -> str:
         return f'{self.user} - {self.event} ({self.get_status_display()})'
+
+    def is_hold_expired(self, now: datetime) -> bool:
+        """Whether this is a hold at or past its expires_at, which the expiry job hasn't marked expired yet.
+
+        It still takes its seat until then, but it can no longer be confirmed or cancelled: confirm() and cancel()
+        expire it instead.
+        """
+        expires_at = self.expires_at  # set for every hold, by a check constraint
+        return self.status == ReservationStatus.HELD and expires_at is not None and expires_at <= now

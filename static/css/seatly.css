@@ -250,6 +250,20 @@ button:hover,
     text-decoration: none;
 }
 
+/* A secondary button: beside a primary one, or for an action that gives something up, such as leaving a waitlist. */
+button.button-secondary,
+.button.button-secondary {
+    border-color: var(--seat);
+    background: transparent;
+    color: var(--seat);
+}
+
+button.button-secondary:hover,
+.button.button-secondary:hover {
+    border-color: var(--seat);
+    background: var(--info-bg);
+}
+
 /* Forms, including the markup Django renders for {{ form }} */
 
 form > div {
@@ -350,7 +364,8 @@ input[type="radio"] {
     background: var(--surface);
 }
 
-.event-card h2 {
+.event-card h2,
+.event-card h3 {
     margin: 0 0 0.25rem;
     font-size: 1.25rem;
 }
@@ -444,11 +459,60 @@ input[type="radio"] {
 }
 
 /* A row of actions: a confirmation page's button and its way back, or the booking panel's Confirm my seat and Cancel
-   reservation, which is the link alone once the seat is confirmed. */
+   reservation, which is the link alone once the seat is confirmed. A card's on My reservations too, set closer below. */
 
-.confirm-actions {
+.confirm-actions,
+.reservation-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.75rem 1.5rem;
+}
+
+/* My reservations: a card for each reservation and waitlist spot, with its status and actions. */
+
+.my-waitlist {
+    margin-top: 2rem;
+}
+
+/* .event-card leaves its lines without margins. */
+.my-reservations .event-card p + p,
+.my-waitlist .event-card p + p {
+    margin-top: 0.5rem;
+}
+
+.reservation-status {
+    display: inline-block;
+    padding: 0.125rem 0.5rem;
+    border-radius: var(--radius);
+    background: var(--info-bg);
+    color: var(--info);
+    font-size: 0.875rem;
+    font-weight: 600;
+}
+
+.reservation-status-held {
+    background: var(--warning-bg);
+    color: var(--warning);
+}
+
+.reservation-status-confirmed {
+    background: var(--success-bg);
+    color: var(--success);
+}
+
+.reservation-status-cancelled,
+.reservation-status-expired {
+    background: var(--line);
+    color: var(--ink);
+}
+
+/* Laid out as .confirm-actions, but closer together, to fit a card. */
+.reservation-actions {
+    gap: 0.5rem 0.75rem;
+    margin-top: 0.75rem;
+}
+
+.reservation-actions form {
+    margin: 0;
 }

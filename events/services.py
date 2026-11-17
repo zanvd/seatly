@@ -288,8 +288,7 @@ def is_reservation_cancellable(reservation: Reservation) -> bool:
         return False
     if reservation.status == Reservation.Status.CONFIRMED:
         return True
-    expires_at = reservation.expires_at  # set for every hold, by a check constraint
-    return reservation.status == Reservation.Status.HELD and expires_at is not None and expires_at > now
+    return reservation.status == Reservation.Status.HELD and not reservation.is_hold_expired(now)
 
 
 def cancel(reservation: Reservation) -> None:
@@ -352,8 +351,7 @@ def _expire_if_due(reservation: Reservation, event: Event, now: datetime) -> boo
     """
     if reservation.status == Reservation.Status.EXPIRED:
         return True
-    expires_at = reservation.expires_at  # set for every hold, by a check constraint
-    if reservation.status != Reservation.Status.HELD or expires_at is None or expires_at > now:
+    if not reservation.is_hold_expired(now):
         return False
     _move(reservation, Reservation.Status.EXPIRED)
     promote_waitlist(event)

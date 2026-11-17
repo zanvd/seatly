@@ -1,9 +1,11 @@
+from datetime import timedelta
 from itertools import product
 
 import pytest
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.db.models.deletion import RestrictedError
+from django.utils import timezone
 
 from events.models import Reservation
 from tests.factories import MakeEvent, MakeReservation, MakeUser
@@ -110,3 +112,27 @@ def test_reserved_event_or_user_cannot_be_deleted(make_reservation: MakeReservat
     r = make_reservation()
     with pytest.raises(RestrictedError):
         getattr(r, relation).delete()
+
+
+# is_hold_expired()
+
+EXPIRES_IN = [timedelta(minutes=-1), timedelta(0), timedelta(minutes=1)]
+EXPIRES_IN_IDS = ['past', 'now', 'future']
+
+
+@pytest.mark.parametrize(
+    ('expires_in', 'expired'), list(zip(EXPIRES_IN, [True, True, False], strict=True)), ids=EXPIRES_IN_IDS
+)
+def test_hold_is_expired_at_and_after_its_expires_at(expires_in: timedelta, expired: bool) -> None:
+    now = timezone.now()
+    hold = Reservation(status=Status.HELD, expires_at=now + expires_in)
+    assert hold.is_hold_expired(now) is expired
+
+
+@pytest.mark.parametrize('expires_in', [*EXPIRES_IN, None], ids=[*EXPIRES_IN_IDS, 'none'])
+@pytest.mark.parametrize('status', [Status.CONFIRMED, *INACTIVE])
+def test_only_a_hold_is_hold_expired(status: str, expires_in: timedelta | None) -> None:
+    # Whatever its expires_at: confirm() keeps the hold's, so a confirmed reservation's soon lies in the past.
+    now = timezone.now()
+    reservation = Reservation(status=status, expires_at=None if expires_in is None else now + expires_in)
+    assert not reservation.is_hold_expired(now)
