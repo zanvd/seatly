@@ -1,19 +1,34 @@
+import logging
 from typing import Final, cast
 
 from django import forms
-from django.contrib import admin
+from django.conf import settings
+from django.contrib import admin, messages
+from django.contrib.admin import helpers
+from django.db import transaction
 from django.db.models import QuerySet
 from django.forms.models import BaseInlineFormSet
 from django.http import HttpRequest
+from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils.html import format_html
 from django.utils.http import urlencode
+from django.utils.translation import ngettext
 from django_stubs_ext import WithAnnotations
 
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EventQuerySet, SeatsLeft
+from .services import cancel_event, count_cancellation_emails, is_cancellable
+
+# Not under the django logger, as in services.py: Python prints its errors to stderr even with no LOGGING setting.
+logger = logging.getLogger(__name__)
 
 INLINE_RESERVATIONS: Final = 50
+
+CANCEL_CONFIRMATION_TEMPLATE: Final = 'admin/events/event/cancel_selected_confirmation.html'
+# The fields the confirmation page's form posts besides one for each event: the CSRF token, the action and post=yes.
+CANCEL_CONFIRMATION_EXTRA_FIELDS: Final = 3
+CANCEL_HISTORY_MESSAGE: Final = 'Cancelled with the "Cancel selected events" action.'
 
 
 class EventFilter(admin.RelatedOnlyFieldListFilter):
@@ -71,6 +86,7 @@ class EventAdmin(admin.ModelAdmin[Event]):
     autocomplete_fields = ('organizer',)
     readonly_fields = ('slug', 'all_reservations', 'created_at', 'updated_at')
     inlines = (ReservationInline,)
+    actions = ('cancel_events',)
 
     def get_readonly_fields(self, request: HttpRequest, obj: Event | None = None) -> list[str] | tuple[str, ...]:
         fields = super().get_readonly_fields(request, obj)
@@ -95,6 +111,103 @@ class EventAdmin(admin.ModelAdmin[Event]):
         url = reverse('admin:events_reservation_changelist')
         query = urlencode({'event__id__exact': event.pk})
         return format_html('<a href="{}?{}">View all reservations ({})</a>', url, query, event.reservations.count())
+
+    @admin.action(description='Cancel selected events', permissions=['change'])
+    def cancel_events(self, request: HttpRequest, queryset: QuerySet[Event]) -> TemplateResponse | None:
+        """Cancel the selected events with cancel_event(), as an organizer's cancel does, once the admin confirms.
+
+        The changelist's POST shows a confirmation page, as the delete action does, and the page's POST (with post=yes)
+        cancels the events it lists for cancelling. cancel_event() skips drafts, cancelled events and events that have
+        ended. When it would skip every selected event there's nothing to confirm, so the changelist says so straight
+        away, as it does when there are more to cancel than the confirmation page could post.
+        """
+        events = list(queryset)
+        if request.POST.get('post'):
+            self._cancel_events(request, events)
+            return None
+        cancellable = [event for event in events if is_cancellable(event)]
+        if not cancellable:
+            self._report_skipped(request, len(events))
+            return None
+        limit = settings.DATA_UPLOAD_MAX_NUMBER_FIELDS
+        # Django answers 400 to a POST with more fields than that, so the page's Yes button would cancel nothing.
+        if limit is not None and len(cancellable) + CANCEL_CONFIRMATION_EXTRA_FIELDS > limit:
+            message = (
+                "Can't cancel %(count)d events at once: the most is %(most)d. Select fewer, for example by filtering "
+                'the list.'
+            )
+            most = limit - CANCEL_CONFIRMATION_EXTRA_FIELDS
+            self.message_user(request, message % {'count': len(cancellable), 'most': most}, messages.ERROR)
+            return None
+        context = {
+            **self.admin_site.each_context(request),
+            'title': ngettext('Cancel %(count)d event', 'Cancel %(count)d events', len(cancellable))
+            % {'count': len(cancellable)},
+            'subtitle': None,
+            'opts': self.opts,
+            'media': self.media,
+            'action_checkbox_name': helpers.ACTION_CHECKBOX_NAME,
+            'cancellable': cancellable,
+            'skipped': [event for event in events if not is_cancellable(event)],
+            'email_count': count_cancellation_emails(cancellable),
+        }
+        request.current_app = self.admin_site.name
+        return TemplateResponse(request, CANCEL_CONFIRMATION_TEMPLATE, context)
+
+    def _cancel_events(self, request: HttpRequest, events: list[Event]) -> None:
+        """Cancel each event, with a history entry, and say how many were cancelled, skipped and failed.
+
+        Each event is cancelled in its own transaction, which emails its attendees once it commits. One transaction for
+        all of them would keep every selected event locked, and so closed to bookings, until the last one was done.
+        """
+        cancelled = skipped = failed = 0
+        for event in events:
+            try:
+                # The history entry is saved with the cancel, so neither is saved without the other.
+                with transaction.atomic():
+                    done = cancel_event(event)
+                    if done:
+                        self.log_change(request, event, CANCEL_HISTORY_MESSAGE)
+            except Event.DoesNotExist:
+                # Deleted since the selection was read: there's nothing left to cancel, and the changelist no longer
+                # lists it.
+                continue
+            except Exception:
+                # Any error, so it costs only its own event: a 500 page would hide that the events before it are
+                # cancelled. Logged with the event's pk, as a record of what to try again.
+                logger.exception('Could not cancel event %s.', event.pk)
+                failed += 1
+                continue
+            if done:
+                cancelled += 1
+            else:
+                skipped += 1
+        if cancelled:
+            message = ngettext(
+                'Cancelled %(count)d event. Everyone who had a reservation or a waitlist spot gets an email.',
+                'Cancelled %(count)d events. Everyone who had a reservation or a waitlist spot gets an email.',
+                cancelled,
+            )
+            self.message_user(request, message % {'count': cancelled}, messages.SUCCESS)
+        if skipped:
+            self._report_skipped(request, skipped)
+        if failed:
+            message = ngettext(
+                "Couldn't cancel %(count)d event because of an error, which has been logged. Try again: events that "
+                'are already cancelled are skipped.',
+                "Couldn't cancel %(count)d events because of errors, which have been logged. Try again: events that "
+                'are already cancelled are skipped.',
+                failed,
+            )
+            self.message_user(request, message % {'count': failed}, messages.ERROR)
+
+    def _report_skipped(self, request: HttpRequest, count: int) -> None:
+        message = ngettext(
+            "Skipped %(count)d event: only published events that haven't ended can be cancelled.",
+            "Skipped %(count)d events: only published events that haven't ended can be cancelled.",
+            count,
+        )
+        self.message_user(request, message % {'count': count}, messages.WARNING)
 
 
 @admin.register(Reservation)

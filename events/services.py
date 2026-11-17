@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Collection
 from contextlib import suppress
 
 from django.core.mail import EmailMessage, mailers
@@ -40,6 +41,17 @@ def affected_attendees(event: Event) -> QuerySet[User]:
     reserved = Reservation.objects.active().filter(event=event).values('user')
     waitlisted = WaitlistEntry.objects.filter(event=event).values('user')
     return User.objects.filter(Q(pk__in=reserved) | Q(pk__in=waitlisted))
+
+
+def count_cancellation_emails(events: Collection[Event]) -> int:
+    """How many emails cancelling the events would send: one to each of each event's affected_attendees().
+
+    So someone with a reservation or a waitlist spot for two of them counts twice. One query, however many events.
+    """
+    reserved = Reservation.objects.active().filter(event__in=events).values('event', 'user')
+    waitlisted = WaitlistEntry.objects.filter(event__in=events).values('event', 'user')
+    # UNION, not UNION ALL: someone with both a reservation and a waitlist spot for an event gets one email for it.
+    return reserved.union(waitlisted).count()
 
 
 def is_cancellable(event: Event) -> bool:

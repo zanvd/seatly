@@ -16,7 +16,13 @@ from pytest_django import DjangoCaptureOnCommitCallbacks
 from accounts.models import User
 from events import services
 from events.models import Event, Reservation, WaitlistEntry
-from events.services import affected_attendees, cancel_event, is_cancellable, publish_event
+from events.services import (
+    affected_attendees,
+    cancel_event,
+    count_cancellation_emails,
+    is_cancellable,
+    publish_event,
+)
 from tests.factories import MakeEvent, MakeReservation, MakeUser, MakeWaitlistEntry
 
 pytestmark = pytest.mark.django_db
@@ -106,6 +112,45 @@ def test_affected_attendees_are_those_with_an_active_reservation_or_a_waitlist_s
     make_waitlist_entry()
 
     assert list(affected_attendees(event).order_by('pk')) == [held, confirmed, waitlisted, both]
+
+
+# count_cancellation_emails()
+
+
+def test_count_cancellation_emails_counts_the_emails_cancelling_sends(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    event: Event,
+) -> None:
+    other = make_event(status=PUBLISHED)
+    held, both, at_each = make_user(), make_user(), make_user()
+    make_reservation(event=event, user=held)
+    # One email for both.
+    make_reservation(event=event, user=both, status=CONFIRMED)
+    make_waitlist_entry(event=event, user=both)
+    # One for each event.
+    make_reservation(event=event, user=at_each)
+    make_waitlist_entry(event=other, user=at_each)
+    # None: inactive reservations, and other events' attendees.
+    make_reservation(event=event, status=Reservation.Status.CANCELLED)
+    make_reservation(event=other, status=Reservation.Status.EXPIRED)
+    make_reservation()
+    make_waitlist_entry()
+
+    count = count_cancellation_emails([event, other])
+
+    with django_capture_on_commit_callbacks(execute=True):
+        cancel_event(event)
+        cancel_event(other)
+    assert count == len(mailoutbox) == 4
+
+
+def test_count_cancellation_emails_for_no_events_is_zero() -> None:
+    assert count_cancellation_emails([]) == 0
 
 
 # cancel_event()
