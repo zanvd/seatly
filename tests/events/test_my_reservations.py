@@ -674,7 +674,7 @@ def fill(event: Event, make_reservation: MakeReservation) -> None:
         make_reservation(event=event, status=CONFIRMED)
 
 
-def test_waitlist_spot_shows_its_position_and_a_leave_button(
+def test_waitlist_spot_shows_its_position_and_a_leave_link(
     client: Client,
     make_reservation: MakeReservation,
     make_waitlist_entry: MakeWaitlistEntry,
@@ -694,10 +694,12 @@ def test_waitlist_spot_shows_its_position_and_a_leave_button(
     card = only_card(html, 'my-waitlist')
     assert f'<a href="{reverse("events:event_detail", args=[event.slug])}">Jazz Night</a>' in card
     assertInHTML("<p>You're number 2 on the waitlist.</p>", card)
-    assert f'<form method="post" action="/events/{event.slug}/waitlist/">' in card
-    assert 'name="csrfmiddlewaretoken"' in card
+    # A link to the page that asks to confirm, as cancelling a reservation is: leaving gives up the place. With back,
+    # so that page and the leaving go back here.
+    assert '<form' not in card
     assertInHTML(
-        f'<button type="submit" class="button-secondary" aria-describedby="waitlist-{entry.pk}">Leave</button>',
+        f'<a href="/events/{event.slug}/waitlist/?back=my_reservations" aria-describedby="waitlist-{entry.pk}">'
+        'Leave the waitlist</a>',
         card,
     )
     # The spot isn't a reservation.

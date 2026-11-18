@@ -49,9 +49,13 @@
     {% endwith %}
     {% elif booking.action == 'waitlist_spot' %}
     <p>You're number {{ booking.waitlist_position }} on the waitlist.</p>
+    <div class="confirm-actions">
+        <a href="{% url 'events:event_waitlist' event.slug %}">Leave the waitlist</a>
+    </div>
     {% elif booking.action == 'join_waitlist' %}
-    <form method="post" action="/events/{{ event.slug }}/waitlist/">
+    <form method="post" action="{% url 'events:event_waitlist' event.slug %}">
         {% csrf_token %}
+        <input type="hidden" name="intent" value="join">
         <button type="submit">Join the waitlist</button>
     </form>
     {% endif %}

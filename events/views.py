@@ -23,14 +23,16 @@ from django.views.generic import CreateView, DetailView, ListView, TemplateView,
 from accounts.mixins import OrganizerRequiredMixin
 from accounts.models import User
 
-from .booking import get_booking, my_reservations, my_waitlist_spots
+from .booking import get_booking, my_reservations, my_waitlist_spots, waitlist_position
 from .forms import EventFilterForm, EventForm
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
 from .permissions import EventOwnerRequiredMixin, can_edit_event, can_manage_event, can_view_event, own_or_not_draft
 from .services import (
     AlreadyReserved,
+    AlreadyWaitlisted,
     EventFull,
+    EventNotFull,
     EventNotOpen,
     EventStarted,
     HoldExpired,
@@ -41,6 +43,8 @@ from .services import (
     confirm,
     is_cancellable,
     is_reservation_cancellable,
+    join_waitlist,
+    leave_waitlist,
     publish_event,
     reserve,
 )
@@ -263,28 +267,62 @@ class EventCancelView(EventOwnerRequiredMixin, TemplateView):
         return redirect('events:event_detail', self.event.slug)
 
 
-# LoginRequiredMixin checks the login, not LoginRequiredMiddleware: the middleware would send a visitor back here after
-# logging in, and this URL only takes a POST.
-@method_decorator(login_not_required, name='dispatch')
-class EventReserveView(LoginRequiredMixin, View):
-    """Hold a seat of the event for the user, then go back to its page, which shows the hold. POST only.
+# The pages other than its event's that a change to a reservation or a waitlist spot can go back to, by the name a back
+# field gives. Names rather than URLs, so the field can't send anyone to another site.
+BACK_PAGES: Final = {'my_reservations': 'events:my_reservations'}
 
-    Someone else's draft is a 404, as on its page. Whatever reserve() refuses becomes a message on the event's page.
+
+class BackPageMixin:
+    """For a view whose change goes back to the page its back field names (see BACK_PAGES), else to its event's page."""
+
+    request: HttpRequest
+
+    def back_page(self) -> str:
+        """The page the request's back field names, if it's in BACK_PAGES, else ''.
+
+        A form sends the field with its POST, and a link has it in its query string.
+        """
+        params = self.request.POST if self.request.method == 'POST' else self.request.GET
+        back = params.get('back', '')
+        return back if back in BACK_PAGES else ''
+
+    def back_url(self, event: Event) -> str:
+        """Where the change goes back to: the page back_page() names, else the event's page."""
+        back = self.back_page()
+        return reverse(BACK_PAGES[back]) if back else reverse('events:event_detail', args=[event.slug])
+
+
+# LoginRequiredMixin checks the login, not LoginRequiredMiddleware: the middleware would send a visitor back here after
+# logging in, and these URLs take a POST, which a redirect can't repeat.
+@method_decorator(login_not_required, name='dispatch')
+class EventBookingView(LoginRequiredMixin, View):
+    """A change the user makes to their place at an event, a seat or a waitlist spot, then back to the event's page,
+    unless a view says otherwise. POST only, unless a view adds a page to confirm it.
+
+    Someone else's draft is a 404, as on its page. Whatever the service refuses becomes a message on the event's page.
     """
 
     http_method_names = ['post']
 
     def handle_no_permission(self) -> HttpResponseRedirect:
-        # Back to the event's page after logging in, rather than to this URL, which only takes a POST.
+        # Back to the event's page after logging in, rather than to this URL, which mainly takes a POST.
         return redirect_to_login(reverse('events:event_detail', args=[self.kwargs['slug']]))
 
-    def post(self, request: HttpRequest, slug: str) -> HttpResponse:
-        # LoginRequiredMixin lets only a logged-in user through.
-        user = cast('User', request.user)
+    def get_event(self, user: User, slug: str) -> Event:
         event = get_object_or_404(Event.objects.filter(own_or_not_draft(user)), slug=slug)
         if not can_view_event(user, event):
             # Only the owner gets here, after leaving the organizers group: their draft's page is a 404 too.
             raise event_not_found()
+        return event
+
+
+class EventReserveView(EventBookingView):
+    """Hold a seat of the event for the user, then go back to its page, which shows the hold."""
+
+    def post(self, request: HttpRequest, slug: str) -> HttpResponse:
+        # LoginRequiredMixin lets only a logged-in user through.
+        user = cast('User', request.user)
+        event = self.get_event(user, slug)
         try:
             reservation = reserve(user, event)
         except Event.DoesNotExist:
@@ -313,6 +351,72 @@ class EventReserveView(LoginRequiredMixin, View):
         return redirect('events:event_detail', event.slug)
 
 
+class EventWaitlistView(BackPageMixin, EventBookingView):
+    """Put the user on the event's waitlist, or take them off it, then go back (see back_url()).
+
+    One URL for both. A form says which it means in its intent field, join or leave, and a POST without one does
+    whichever fits: it takes the user off the list if they're on it, else puts them on. The field stops a repeated or
+    stale submit from doing the opposite: a second click on Join says the user is on the list, instead of taking them
+    off, and a second click on Leave says they're off it, instead of putting them back at the end. Joining is refused
+    unless the event is full and the user has no seat (see join_waitlist()), and leaving never is.
+
+    A GET asks to confirm leaving, as it costs the user their place: joining again puts them at the end. Joining needs
+    no such step. A GET for a user who isn't on the list goes to the event's page, which says what they can do.
+    """
+
+    # HEAD and OPTIONS too, as for a TemplateView, such as EventCancelView's page.
+    http_method_names = ['get', 'post', 'head', 'options']
+    template_name = 'events/waitlist_leave.html'
+
+    def get(self, request: HttpRequest, slug: str) -> HttpResponse:
+        # LoginRequiredMixin lets only a logged-in user through.
+        user = cast('User', request.user)
+        event = self.get_event(user, slug)
+        entry = WaitlistEntry.objects.filter(event=event, user=user).first()
+        if entry is None:
+            # Nothing to confirm, such as from a link kept after leaving: the event's page, whatever back names.
+            return redirect('events:event_detail', event.slug)
+        context = {
+            'event': event,
+            'position': waitlist_position(entry),
+            # The form passes back on, and Keep my place goes there.
+            'back': self.back_page(),
+            'back_url': self.back_url(event),
+        }
+        return render(request, self.template_name, context)
+
+    def post(self, request: HttpRequest, slug: str) -> HttpResponse:
+        # LoginRequiredMixin lets only a logged-in user through.
+        user = cast('User', request.user)
+        event = self.get_event(user, slug)
+        intent = request.POST.get('intent')
+        try:
+            # A form that said join never leaves, and one that said leave never joins. A bare POST tries to leave first.
+            if intent != 'join' and leave_waitlist(user, event):
+                messages.success(request, 'You left the waitlist.')
+            elif intent == 'leave':
+                # Another request of theirs left first, such as from a double click.
+                messages.info(request, "You're not on the waitlist for this event.")
+            else:
+                entry = join_waitlist(user, event)
+                messages.success(request, f"You joined the waitlist. You're number {waitlist_position(entry)}.")
+        except Event.DoesNotExist:
+            # Deleted since it was looked up, such as in the admin.
+            raise event_not_found() from None
+        except AlreadyWaitlisted:
+            # Another request of theirs joined first, such as from a double click: the unique constraint caught it.
+            messages.info(request, "You're already on the waitlist for this event.")
+        except AlreadyReserved:
+            messages.info(request, 'You already have a reservation for this event.')
+        except EventNotFull:
+            # A seat was freed since the page was shown. Its page then offers it.
+            messages.info(request, 'This event has a free seat now, so you can reserve it instead.')
+        except EventNotOpen:
+            # A draft, or an event cancelled or started since its page was shown. The event's page says which.
+            messages.error(request, "This event's waitlist can't be joined.")
+        return redirect(self.back_url(event))
+
+
 def reservation_not_found() -> Http404:
     # get_object_or_404()'s own message, so a reservation deleted after its lookup reads like a missing one.
     return Http404(f'No {Reservation._meta.object_name} matches the given query.')
@@ -321,15 +425,11 @@ def reservation_not_found() -> Http404:
 STARTED_MESSAGE: Final = "This event has already started, so your reservation can't be changed."
 EXPIRED_HOLD_MESSAGE: Final = 'Sorry, your hold expired before you confirmed it, so the seat is no longer yours.'
 
-# The pages other than its event's that a change to a reservation can go back to, by the name a back field gives.
-# Names rather than URLs, so the field can't send anyone to another site.
-BACK_PAGES: Final = {'my_reservations': 'events:my_reservations'}
-
 
 # Logged in by LoginRequiredMixin, not LoginRequiredMiddleware, so each view picks where a visitor goes to log in
 # (see their handle_no_permission()).
 @method_decorator(login_not_required, name='dispatch')
-class OwnReservationView(LoginRequiredMixin, View):
+class OwnReservationView(BackPageMixin, LoginRequiredMixin, View):
     """A change the user makes to their own reservation, which then goes back to its event's page, or to the page its
     back field names (see back_url()).
 
@@ -340,20 +440,6 @@ class OwnReservationView(LoginRequiredMixin, View):
         # LoginRequiredMixin lets only a logged-in user through.
         user = cast('User', self.request.user)
         return get_object_or_404(Reservation.objects.filter(user=user).select_related('event'), pk=pk)
-
-    def back_page(self) -> str:
-        """The page the request's back field names, if it's in BACK_PAGES, else ''.
-
-        A form sends the field with its POST, and a link has it in its query string.
-        """
-        params = self.request.POST if self.request.method == 'POST' else self.request.GET
-        back = params.get('back', '')
-        return back if back in BACK_PAGES else ''
-
-    def back_url(self, event: Event) -> str:
-        """Where the change goes back to: the page back_page() names, else the event's page."""
-        back = self.back_page()
-        return reverse(BACK_PAGES[back]) if back else reverse('events:event_detail', args=[event.slug])
 
 
 class ReservationConfirmView(OwnReservationView):

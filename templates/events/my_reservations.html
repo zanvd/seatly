@@ -83,10 +83,7 @@
             </p>
             <p>You're number {{ spot.position }} on the waitlist.</p>
             <div class="reservation-actions">
-                <form method="post" action="/events/{{ event.slug }}/waitlist/">
-                    {% csrf_token %}
-                    <button type="submit" class="button-secondary" aria-describedby="waitlist-{{ spot.entry.pk }}">Leave</button>
-                </form>
+                <a href="{% url 'events:event_waitlist' event.slug %}?back=my_reservations" aria-describedby="waitlist-{{ spot.entry.pk }}">Leave the waitlist</a>
             </div>
         </li>
         {% endwith %}

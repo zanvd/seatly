@@ -15,6 +15,7 @@ from .emails import send_event_cancelled_email, send_reservation_confirmed_email
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import violates
 from .models.reservation import ACTIVE_UNIQUE_CONSTRAINT, ReservationStatus
+from .models.waitlist import WAITLIST_UNIQUE_CONSTRAINT
 
 # Not under the django logger: with DEBUG off and no LOGGING setting, Django's own loggers drop errors, while Python
 # still prints this one's to stderr.
@@ -137,11 +138,11 @@ def cancel_event(event: Event) -> bool:
 
 
 class ReservationError(Exception):
-    """A reservation change the service refused. Views turn each kind into a message for the user."""
+    """A reservation or waitlist change the service refused. Views turn each kind into a message for the user."""
 
 
 class EventNotOpen(ReservationError):
-    """The event can't be reserved: it isn't published, or it has already started."""
+    """The event can't be reserved, nor its waitlist joined: it isn't published, or it has already started."""
 
 
 class EventFull(ReservationError):
@@ -150,6 +151,14 @@ class EventFull(ReservationError):
 
 class AlreadyReserved(ReservationError):
     """The user already has a held or confirmed reservation for the event."""
+
+
+class EventNotFull(ReservationError):
+    """The event has a free seat, so its waitlist can't be joined: the user can reserve it."""
+
+
+class AlreadyWaitlisted(ReservationError):
+    """The user is already on the event's waitlist."""
 
 
 class EventStarted(ReservationError):
@@ -330,3 +339,47 @@ def _move(reservation: Reservation, to: ReservationStatus, **fields: Any) -> Non
     for name, value in fields.items():
         setattr(reservation, name, value)
     reservation.save(update_fields=['status', *fields])
+
+
+# The waitlist
+
+
+def join_waitlist(user: User, event: Event) -> WaitlistEntry:
+    """Put the user at the end of the event's waitlist, and return their new entry.
+
+    Goes by the stored event row, locked until the transaction ends, as reserve() does, so a seat can't be taken or the
+    event cancelled between the checks and the insert. Raises EventNotOpen unless the event is published and hasn't
+    started, AlreadyReserved if the user has a held or confirmed reservation for it, EventNotFull if it has a free seat
+    (the user can reserve it instead), and AlreadyWaitlisted if the user is on its waitlist already. Raises
+    Event.DoesNotExist if the event has been deleted.
+
+    A hold past its expires_at still takes its seat until it's marked expired, so it counts as taken here too, as in
+    reserve() and on the event's page.
+    """
+    with transaction.atomic():
+        locked = Event.objects.select_for_update().get(pk=event.pk)
+        if locked.status != Event.Status.PUBLISHED or locked.starts_at <= timezone.now():
+            raise EventNotOpen(f'Event {locked.pk} is not open for its waitlist.')
+        active = Reservation.objects.active().filter(event=locked)
+        if active.filter(user=user).exists():
+            raise AlreadyReserved(f'User {user.pk} already has a reservation for event {locked.pk}.')
+        if active.count() < locked.capacity:
+            raise EventNotFull(f'Event {locked.pk} has a free seat.')
+        # No savepoint around the insert, as in reserve(): if it fails, the exception raised below rolls the block back.
+        try:
+            return WaitlistEntry.objects.create(event=locked, user=user)
+        except IntegrityError as exc:
+            if violates(exc, WAITLIST_UNIQUE_CONSTRAINT):
+                # Another request of the user's got in first, such as from a double click.
+                raise AlreadyWaitlisted(f'User {user.pk} is already on the waitlist for event {locked.pk}.') from exc
+            raise
+
+
+def leave_waitlist(user: User, event: Event) -> bool:
+    """Take the user off the event's waitlist, and return whether they were on it.
+
+    Whatever the event's state, so the user can always leave. Those behind them move up on their own: a position is
+    the number of entries ahead (see waitlist_position()), and nothing is stored.
+    """
+    deleted, _ = WaitlistEntry.objects.filter(event=event, user=user).delete()
+    return deleted > 0

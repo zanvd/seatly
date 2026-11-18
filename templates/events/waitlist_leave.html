@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+
+{% block title %}Leave the waitlist · Seatly{% endblock %}
+
+{% block content %}
+<header class="page-header">
+    <h1>Leave the waitlist for {{ event.title }}?</h1>
+</header>
+<p>
+    You're number {{ position }} on the waitlist. If you leave, you lose your place: joining again puts you at the end.
+</p>
+<form class="confirm-actions" method="post" action="{% url 'events:event_waitlist' event.slug %}">
+    {% csrf_token %}
+    <input type="hidden" name="intent" value="leave">
+    {% if back %}
+    <input type="hidden" name="back" value="{{ back }}">
+    {% endif %}
+    <button type="submit">Leave the waitlist</button>
+    <a href="{{ back_url }}">Keep my place</a>
+</form>
+{% endblock %}

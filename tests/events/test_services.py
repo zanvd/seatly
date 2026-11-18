@@ -12,6 +12,7 @@ from django.utils import dateformat, timezone
 from pytest_django import DjangoCaptureOnCommitCallbacks, Settings
 
 from events import services
+from events.booking import waitlist_position
 from events.emails import (
     send_event_cancelled_email,
     send_reservation_confirmed_email,
@@ -20,7 +21,9 @@ from events.emails import (
 from events.models import Event, Reservation, WaitlistEntry
 from events.services import (
     AlreadyReserved,
+    AlreadyWaitlisted,
     EventFull,
+    EventNotFull,
     EventNotOpen,
     EventStarted,
     HoldExpired,
@@ -33,6 +36,8 @@ from events.services import (
     count_cancellation_emails,
     is_cancellable,
     is_reservation_cancellable,
+    join_waitlist,
+    leave_waitlist,
     publish_event,
     reserve,
 )
@@ -779,6 +784,268 @@ def test_reserve_locks_the_event_before_counting_its_seats(make_user: MakeUser, 
         reserve(user, event)
 
     assert lock_reads(queries) == ['events_event FOR UPDATE', 'events_reservation']
+
+
+# join_waitlist()
+
+
+@pytest.fixture
+def full_event(make_event: MakeEvent, make_reservation: MakeReservation) -> Event:
+    event = make_event(capacity=2, status=PUBLISHED)
+    for _ in range(event.capacity):
+        make_reservation(event=event, status=CONFIRMED)
+    return event
+
+
+def test_join_waitlist_adds_the_user_to_a_full_event(make_user: MakeUser, full_event: Event) -> None:
+    user = make_user()
+
+    entry = join_waitlist(user, full_event)
+
+    stored = WaitlistEntry.objects.get()
+    assert stored == entry
+    assert (stored.event, stored.user) == (full_event, user)
+
+
+def test_join_waitlist_puts_users_in_the_order_they_joined(
+    make_user: MakeUser,
+    make_waitlist_entry: MakeWaitlistEntry,
+    full_event: Event,
+) -> None:
+    make_waitlist_entry()  # another event's
+    users = [make_user() for _ in range(3)]
+
+    entries = [join_waitlist(user, full_event) for user in users]
+
+    assert [waitlist_position(entry) for entry in entries] == [1, 2, 3]
+
+
+def test_join_waitlist_takes_no_seat(make_user: MakeUser, full_event: Event) -> None:
+    join_waitlist(make_user(), full_event)
+
+    assert Event.objects.with_seats_left().get(pk=full_event.pk).seats_left == 0
+    assert not Reservation.objects.filter(status=HELD).exists()
+
+
+def test_hold_past_its_expires_at_still_fills_the_event_for_the_waitlist(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    # Until it's marked expired, as reserve() and the event page's seat count have it.
+    event = make_event(capacity=1, status=PUBLISHED)
+    make_reservation(event=event, expires_at=timezone.now() - timedelta(minutes=1))
+
+    join_waitlist(make_user(), event)
+
+    assert WaitlistEntry.objects.count() == 1
+
+
+def test_join_waitlist_rejects_an_event_with_a_free_seat(
+    make_user: MakeUser,
+    make_reservation: MakeReservation,
+    event: Event,
+) -> None:
+    make_reservation(event=event)
+
+    with pytest.raises(EventNotFull):
+        join_waitlist(make_user(), event)
+
+    assert not WaitlistEntry.objects.exists()
+
+
+@pytest.mark.parametrize('status', [RESERVATION_CANCELLED, EXPIRED])
+def test_inactive_reservations_leave_a_seat_free_and_do_not_block_their_user(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+) -> None:
+    event = make_event(capacity=1, status=PUBLISHED)
+    user = make_user()
+    make_reservation(event=event, user=user, status=status)
+
+    with pytest.raises(EventNotFull):
+        join_waitlist(user, event)
+
+    make_reservation(event=event, status=CONFIRMED)
+    assert join_waitlist(user, event).user == user
+
+
+@pytest.mark.parametrize('capacity', [1, 3], ids=['full', 'seats-left'])
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_join_waitlist_rejects_a_user_with_a_reservation(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+    capacity: int,
+) -> None:
+    # With seats left too, it's their own reservation that is the reason, not that the event isn't full.
+    event = make_event(capacity=capacity, status=PUBLISHED)
+    user = make_user()
+    make_reservation(event=event, user=user, status=status)
+
+    with pytest.raises(AlreadyReserved):
+        join_waitlist(user, event)
+
+    assert not WaitlistEntry.objects.exists()
+
+
+def test_joining_the_waitlist_twice_raises_already_waitlisted(make_user: MakeUser, full_event: Event) -> None:
+    user = make_user()
+    entry = join_waitlist(user, full_event)
+
+    with pytest.raises(AlreadyWaitlisted) as exc_info:
+        join_waitlist(user, full_event)
+
+    # From the unique constraint, so two requests at once can't both get in.
+    assert isinstance(exc_info.value.__cause__, IntegrityError)
+    assert list(WaitlistEntry.objects.all()) == [entry]
+
+
+def test_users_and_events_do_not_block_each_other_on_the_waitlist(
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    full_event: Event,
+) -> None:
+    user = make_user()
+    other_event = make_event(capacity=1, status=PUBLISHED)
+    make_reservation(event=other_event, status=CONFIRMED)
+
+    join_waitlist(user, full_event)
+    join_waitlist(make_user(), full_event)
+    join_waitlist(user, other_event)
+
+    assert WaitlistEntry.objects.count() == 3
+
+
+@pytest.mark.parametrize(
+    ('status', 'starts_in'),
+    [
+        (DRAFT, timedelta(days=1)),
+        (CANCELLED, timedelta(days=1)),
+        (PUBLISHED, timedelta(0)),
+        (PUBLISHED, -timedelta(hours=1)),
+        (PUBLISHED, -timedelta(hours=3)),
+    ],
+    ids=['draft', 'cancelled', 'starting-now', 'under-way', 'ended'],
+)
+def test_join_waitlist_rejects_events_that_are_not_published_and_upcoming(
+    frozen_now: datetime,
+    make_user: MakeUser,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    status: str,
+    starts_in: timedelta,
+) -> None:
+    # make_event() ends it two hours after it starts.
+    event = make_event(capacity=1, status=status, starts_at=frozen_now + starts_in)
+    make_reservation(event=event, status=CONFIRMED)
+
+    with pytest.raises(EventNotOpen):
+        join_waitlist(make_user(), event)
+
+    assert not WaitlistEntry.objects.exists()
+
+
+@pytest.mark.parametrize(
+    ('change', 'error'),
+    [({'status': CANCELLED}, EventNotOpen), ({'capacity': 5}, EventNotFull)],
+    ids=['cancelled', 'capacity-raised'],
+)
+def test_join_waitlist_goes_by_the_stored_event(
+    make_user: MakeUser,
+    full_event: Event,
+    change: dict[str, Any],
+    error: type[Exception],
+) -> None:
+    # Changed since the instance was read, such as by its organizer.
+    Event.objects.filter(pk=full_event.pk).update(**change)
+
+    with pytest.raises(error):
+        join_waitlist(make_user(), full_event)
+
+    assert not WaitlistEntry.objects.exists()
+
+
+def test_join_waitlist_of_a_deleted_event_raises_does_not_exist(make_user: MakeUser, event: Event) -> None:
+    Event.objects.filter(pk=event.pk).delete()
+
+    with pytest.raises(Event.DoesNotExist):
+        join_waitlist(make_user(), event)
+
+
+def test_join_waitlist_locks_the_event_before_counting_its_seats(make_user: MakeUser, full_event: Event) -> None:
+    # As reserve() does, and cancel_event() needs: otherwise an entry could be added after the event's waitlist was
+    # emptied.
+    user = make_user()
+
+    with CaptureQueriesContext(connection) as queries:
+        join_waitlist(user, full_event)
+
+    assert lock_reads(queries) == ['events_event FOR UPDATE', 'events_reservation', 'events_reservation']
+
+
+# leave_waitlist()
+
+
+def test_leave_waitlist_removes_the_users_entry(
+    make_waitlist_entry: MakeWaitlistEntry,
+    make_user: MakeUser,
+    event: Event,
+) -> None:
+    user = make_user()
+    make_waitlist_entry(event=event, user=user)
+    ahead = make_waitlist_entry(event=event)
+    elsewhere = make_waitlist_entry(user=user)
+
+    assert leave_waitlist(user, event) is True
+
+    assert set(WaitlistEntry.objects.all()) == {ahead, elsewhere}
+
+
+def test_leave_waitlist_returns_false_for_a_user_who_is_not_on_it(
+    make_waitlist_entry: MakeWaitlistEntry,
+    make_user: MakeUser,
+    event: Event,
+) -> None:
+    other = make_waitlist_entry(event=event)
+
+    assert leave_waitlist(make_user(), event) is False
+
+    assert list(WaitlistEntry.objects.all()) == [other]
+
+
+def test_those_behind_move_up_when_a_user_leaves(
+    make_waitlist_entry: MakeWaitlistEntry,
+    make_user: MakeUser,
+    event: Event,
+) -> None:
+    leaving = make_user()
+    make_waitlist_entry(event=event)
+    make_waitlist_entry(event=event, user=leaving)
+    behind = make_waitlist_entry(event=event)
+    assert waitlist_position(behind) == 3
+
+    leave_waitlist(leaving, event)
+
+    assert waitlist_position(behind) == 2
+
+
+@pytest.mark.parametrize('status', [DRAFT, CANCELLED])
+def test_leave_waitlist_works_for_any_state_of_the_event(
+    make_waitlist_entry: MakeWaitlistEntry,
+    make_event: MakeEvent,
+    status: str,
+) -> None:
+    event = make_event(status=status, starts_at=timezone.now() - timedelta(hours=1))
+    entry = make_waitlist_entry(event=event)
+
+    assert leave_waitlist(entry.user, event) is True
+
+    assert not WaitlistEntry.objects.exists()
 
 
 # confirm()

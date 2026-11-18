@@ -13,6 +13,7 @@ urlpatterns = [
     path('events/<slug:slug>/publish/', views.EventPublishView.as_view(), name='event_publish'),
     path('events/<slug:slug>/cancel/', views.EventCancelView.as_view(), name='event_cancel'),
     path('events/<slug:slug>/reserve/', views.EventReserveView.as_view(), name='event_reserve'),
+    path('events/<slug:slug>/waitlist/', views.EventWaitlistView.as_view(), name='event_waitlist'),
     path('reservations/<int:pk>/confirm/', views.ReservationConfirmView.as_view(), name='reservation_confirm'),
     path('reservations/<int:pk>/cancel/', views.ReservationCancelView.as_view(), name='reservation_cancel'),
     path('me/reservations/', views.MyReservationsView.as_view(), name='my_reservations'),

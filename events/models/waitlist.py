@@ -1,5 +1,9 @@
+from typing import Final
+
 from django.conf import settings
 from django.db import models
+
+WAITLIST_UNIQUE_CONSTRAINT: Final = 'waitlist_entry_unique'
 
 
 class WaitlistEntry(models.Model):
@@ -17,7 +21,7 @@ class WaitlistEntry(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=['event', 'user'],
-                name='waitlist_entry_unique',
+                name=WAITLIST_UNIQUE_CONSTRAINT,
                 violation_error_message='This user is already on the waitlist for this event.',
             ),
         ]

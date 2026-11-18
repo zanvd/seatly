@@ -478,6 +478,8 @@ def test_attendee_can_join_waitlist_when_full(
     assertInHTML('<p class="event-seats">0 of 3 left</p>', section)
     assert f'<form method="post" action="/events/{event.slug}/waitlist/">' in section
     assert 'name="csrfmiddlewaretoken"' in section
+    # What it means to do, so a repeated or stale submit can't take the user off the list.
+    assert '<input type="hidden" name="intent" value="join">' in section
     assertInHTML('<button type="submit">Join the waitlist</button>', section)
     assert 'Reserve' not in section
 
@@ -691,7 +693,10 @@ def test_attendee_sees_their_waitlist_spot(
     section = booking_section(page(client, event))
 
     assertInHTML("<p>You're number 2 on the waitlist.</p>", section)
+    # The way off the list is a link to the page that asks to confirm, not a form: leaving gives up the place.
     assert '<form' not in section
+    assertInHTML(f'<a href="/events/{event.slug}/waitlist/">Leave the waitlist</a>', section)
+    assert 'Join the waitlist' not in section
 
 
 def test_waitlist_spot_breaks_created_at_ties_by_pk(
@@ -727,7 +732,9 @@ def test_waitlisted_attendee_can_reserve_a_seat_that_frees_up(
 
     assertInHTML("<p>You're number 1 on the waitlist.</p>", section)
     assertInHTML('<button type="submit">Reserve a seat</button>', section)
-    assert f'/events/{event.slug}/waitlist/' not in section
+    # They may still leave the list, but there is nothing to join.
+    assertInHTML(f'<a href="/events/{event.slug}/waitlist/">Leave the waitlist</a>', section)
+    assert 'Join the waitlist' not in section
 
 
 def test_reservation_is_shown_rather_than_waitlist_spot(
