@@ -1,3 +1,16 @@
+# What web, worker and beat share: the build, the settings and the code, once db and redis are up.
+# Each of them builds its own image, so rebuild them together (make up, or docker compose build), not web alone.
+x-app: &app
+  build: .
+  env_file: .env
+  volumes:
+    - .:/app
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
 services:
   db:
     image: postgres:18
@@ -30,21 +43,23 @@ services:
       start_interval: 1s
 
   web:
-    build: .
+    <<: *app
     command:
       - sh
       - -c
       - python manage.py migrate --noinput && exec python manage.py runserver 0.0.0.0:8000
-    env_file: .env
-    volumes:
-      - .:/app
     ports:
       - "127.0.0.1:8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+
+  worker:
+    <<: *app
+    command: [ "celery", "-A", "config", "worker", "--loglevel", "INFO" ]
+
+  beat:
+    <<: *app
+    # The schedule file records when each task last ran. In /tmp it stays out of the mounted code, but starts over
+    # when the container is recreated, so a run missed while beat was down doesn't catch up. Fine in dev.
+    command: [ "celery", "-A", "config", "beat", "--loglevel", "INFO", "--schedule", "/tmp/celerybeat-schedule" ]
 
 volumes:
   postgres-data:

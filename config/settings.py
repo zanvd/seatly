@@ -12,9 +12,11 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import django_stubs_ext
 import environ
+from django.core.exceptions import ImproperlyConfigured
 
 django_stubs_ext.monkeypatch()
 
@@ -131,6 +133,27 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
+# Celery
+# https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html
+
+REDIS_URL: str = env.str('REDIS_URL')
+
+_redis_parts = urlsplit(REDIS_URL)
+
+if _redis_parts.scheme not in ('redis', 'rediss') or not _redis_parts.hostname:
+    raise ImproperlyConfigured(
+        'REDIS_URL must be a redis:// or rediss:// URL with a host, such as redis://redis:6379/0'
+    )
+
+# Celery uses database 1.
+CELERY_BROKER_URL = CELERY_RESULT_BACKEND = _redis_parts._replace(path='/1').geturl()
+
+# Error reports
+# https://docs.djangoproject.com/en/6.1/howto/error-reporting/#custom-error-reports
+
+# Also hide the Redis and database URLs, which hold passwords.
+DEFAULT_EXCEPTION_REPORTER_FILTER = 'config.error_reports.SafeExceptionReporterFilter'
 
 # Reservations
 
