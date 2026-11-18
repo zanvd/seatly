@@ -4,16 +4,17 @@ from typing import Any
 
 import pytest
 from django.contrib.messages import get_messages
+from django.core.mail import EmailMessage
 from django.db import connection
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
-from pytest_django import Settings
+from pytest_django import DjangoCaptureOnCommitCallbacks, Settings
 from pytest_django.asserts import assertContains, assertNotContains, assertRedirects, assertTemplateUsed
 
 from accounts.models import User
-from events.models import Event, Reservation
-from tests.factories import MakeEvent, MakeReservation, MakeUser
+from events.models import Event, Reservation, WaitlistEntry
+from tests.factories import MakeEvent, MakeReservation, MakeUser, MakeWaitlistEntry
 
 pytestmark = pytest.mark.django_db
 
@@ -486,6 +487,96 @@ def test_over_capacity_event_can_be_edited_without_lowering_capacity(
     assertRedirects(response, edit_url(event), fetch_redirect_response=False)
     event.refresh_from_db()
     assert (event.venue, event.capacity) == ('Blue Room', 3)
+
+
+def test_raising_the_capacity_gives_the_new_seats_to_the_waitlist(
+    organizer_client: Client,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    organizer: User,
+) -> None:
+    event = make_event(
+        organizer=organizer,
+        starts_at=START,
+        ends_at=START + timedelta(hours=2),
+        capacity=1,
+        status=Event.Status.PUBLISHED,
+    )
+    make_reservation(event=event, status=Reservation.Status.CONFIRMED)
+    first, second, third = (make_waitlist_entry(event=event) for _ in range(3))
+
+    with django_capture_on_commit_callbacks(execute=True):
+        response = organizer_client.post(edit_url(event), event_data(event, capacity=3))
+
+    assertRedirects(response, edit_url(event), fetch_redirect_response=False)
+    event.refresh_from_db()
+    assert event.capacity == 3
+    # The two seats it added, to the first two in line, who are each emailed.
+    holds = Reservation.objects.filter(event=event, status=Reservation.Status.HELD).order_by('pk')
+    assert [hold.user for hold in holds] == [first.user, second.user]
+    assert list(WaitlistEntry.objects.all()) == [third]
+    assert sorted(message.to for message in mailoutbox) == sorted([[first.user.email], [second.user.email]])
+
+
+@pytest.mark.parametrize('capacity', [3, 2], ids=['unchanged', 'lowered'])
+def test_an_edit_that_does_not_raise_the_capacity_leaves_the_waitlist_alone(
+    organizer_client: Client,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    organizer: User,
+    capacity: int,
+) -> None:
+    # A free seat and a waitlist at once don't come from bookings (see join_waitlist()), but from the admin, say.
+    event = make_event(
+        organizer=organizer,
+        starts_at=START,
+        ends_at=START + timedelta(hours=2),
+        capacity=3,
+        status=Event.Status.PUBLISHED,
+    )
+    seat = make_reservation(event=event, status=Reservation.Status.CONFIRMED)
+    entry = make_waitlist_entry(event=event)
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        response = organizer_client.post(edit_url(event), event_data(event, venue='Blue Room', capacity=capacity))
+
+    assertRedirects(response, edit_url(event), fetch_redirect_response=False)
+    event.refresh_from_db()
+    assert (event.venue, event.capacity) == ('Blue Room', capacity)
+    assert list(Reservation.objects.all()) == [seat]
+    assert list(WaitlistEntry.objects.all()) == [entry]
+    assert callbacks == []
+
+
+def test_raising_the_capacity_of_an_event_that_has_started_gives_no_seat_to_the_waitlist(
+    organizer_client: Client,
+    make_event: MakeEvent,
+    make_waitlist_entry: MakeWaitlistEntry,
+    organizer: User,
+) -> None:
+    # A hold on it could never be confirmed.
+    now = timezone.now()
+    event = make_event(
+        organizer=organizer,
+        starts_at=now - timedelta(hours=1),
+        ends_at=now + timedelta(hours=1),
+        capacity=1,
+        status=Event.Status.PUBLISHED,
+    )
+    entry = make_waitlist_entry(event=event)
+
+    response = organizer_client.post(edit_url(event), event_data(event, capacity=2))
+
+    assertRedirects(response, edit_url(event), fetch_redirect_response=False)
+    event.refresh_from_db()
+    assert event.capacity == 2
+    assert not Reservation.objects.exists()
+    assert list(WaitlistEntry.objects.all()) == [entry]
 
 
 @pytest.mark.parametrize(

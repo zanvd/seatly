@@ -38,6 +38,7 @@ from events.services import (
     is_reservation_cancellable,
     join_waitlist,
     leave_waitlist,
+    promote_waitlist,
     publish_event,
     reserve,
 )
@@ -1525,3 +1526,495 @@ def test_is_reservation_cancellable_says_whether_cancel_would_cancel(
     else:
         with pytest.raises(ReservationError):
             cancel(reservation)
+
+
+# promote_waitlist()
+
+
+@pytest.fixture
+def one_seat_event(make_event: MakeEvent) -> Event:
+    return make_event(title='Jazz Night', capacity=1, status=PUBLISHED)
+
+
+def held_reservations(event: Event) -> list[Reservation]:
+    return list(Reservation.objects.filter(event=event, status=HELD).order_by('pk'))
+
+
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_cancelling_a_seat_promotes_the_first_waitlist_entry_and_emails_them_once(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+    status: str,
+) -> None:
+    seat = make_reservation(event=one_seat_event, status=status)
+    first = make_waitlist_entry(event=one_seat_event)
+    second = make_waitlist_entry(event=one_seat_event)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        cancel(seat)
+
+    assert stored_status(seat) == RESERVATION_CANCELLED
+    [promoted] = held_reservations(one_seat_event)
+    assert promoted.user == first.user
+    assert list(WaitlistEntry.objects.all()) == [second]
+    # Exactly one email, to the user who got the seat, and none to the one still waiting.
+    [message] = mailoutbox
+    assert message.to == [first.user.email]
+    assert message.subject == 'A seat opened up: Jazz Night'
+
+
+def test_confirming_after_expires_at_promotes_the_first_waitlist_entry(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    hold = make_reservation(event=one_seat_event, expires_at=frozen_now - timedelta(minutes=1))
+    first = make_waitlist_entry(event=one_seat_event)
+    second = make_waitlist_entry(event=one_seat_event)
+
+    with django_capture_on_commit_callbacks(execute=True), pytest.raises(HoldExpired):
+        confirm(hold)
+
+    assert stored_status(hold) == EXPIRED
+    [promoted] = held_reservations(one_seat_event)
+    assert promoted.user == first.user
+    assert list(WaitlistEntry.objects.all()) == [second]
+    [message] = mailoutbox
+    assert message.to == [first.user.email]
+
+
+def test_cancelling_a_hold_after_expires_at_promotes_the_first_waitlist_entry(
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    hold = make_reservation(event=one_seat_event, expires_at=frozen_now)
+    first = make_waitlist_entry(event=one_seat_event)
+
+    with pytest.raises(HoldExpired):
+        cancel(hold)
+
+    [promoted] = held_reservations(one_seat_event)
+    assert promoted.user == first.user
+    assert not WaitlistEntry.objects.exists()
+
+
+def test_promotion_holds_the_seat_for_the_first_entry_for_seat_hold_minutes(
+    settings: Settings,
+    frozen_now: datetime,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    settings.SEAT_HOLD_MINUTES = 7
+    entry = make_waitlist_entry(event=one_seat_event)
+    behind = make_waitlist_entry(event=one_seat_event)
+
+    promote_waitlist(one_seat_event)
+
+    [promoted] = Reservation.objects.all()
+    assert (promoted.event, promoted.user, promoted.status) == (one_seat_event, entry.user, HELD)
+    # Fresh, from now: not from when the entry joined, nor from the hold that freed the seat.
+    assert promoted.expires_at == frozen_now + timedelta(minutes=7)
+    assert promoted.confirmed_at is None
+    assert list(WaitlistEntry.objects.all()) == [behind]
+
+
+def test_promotion_holds_the_seat_only_until_the_event_starts_if_that_is_sooner(
+    settings: Settings,
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    # As reserve() does: from then on it can't be confirmed.
+    settings.SEAT_HOLD_MINUTES = 10
+    event = make_event(capacity=1, starts_at=frozen_now + timedelta(minutes=3), status=PUBLISHED)
+    make_waitlist_entry(event=event)
+
+    promote_waitlist(event)
+
+    [promoted] = Reservation.objects.all()
+    assert promoted.expires_at == event.starts_at
+
+
+def test_promotion_takes_as_many_entries_as_there_are_free_seats_in_the_order_they_joined(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    queued: list[tuple[str, tuple[int, ...]]],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    event = make_event(capacity=3, status=PUBLISHED)
+    make_reservation(event=event, status=CONFIRMED)
+    first, second, third = (make_waitlist_entry(event=event) for _ in range(3))
+    elsewhere = make_waitlist_entry()
+
+    with django_capture_on_commit_callbacks(execute=True) as callbacks:
+        promote_waitlist(event)
+
+    promoted = held_reservations(event)
+    assert [reservation.user for reservation in promoted] == [first.user, second.user]
+    assert Reservation.objects.active().filter(event=event).count() == event.capacity
+    assert set(WaitlistEntry.objects.all()) == {third, elsewhere}
+    assert queued == [(send_waitlist_promoted_email.name, (reservation.pk,)) for reservation in promoted]
+    # One callback for all of them, which is what lets it stop at the first error (see the test below).
+    assert len(callbacks) == 1
+
+
+def test_promotion_goes_by_when_the_entries_joined_then_by_pk_not_by_when_they_were_created(
+    make_event: MakeEvent,
+    make_waitlist_entry: MakeWaitlistEntry,
+    frozen_now: datetime,
+) -> None:
+    event = make_event(capacity=2, status=PUBLISHED)
+    tied_first = make_waitlist_entry(event=event)
+    joined_first = make_waitlist_entry(event=event)
+    tied_second = make_waitlist_entry(event=event)
+    # joined_first was created after tied_first, and joined an hour before it. The other two joined at the same moment.
+    WaitlistEntry.objects.filter(pk=joined_first.pk).update(created_at=frozen_now - timedelta(hours=1))
+    WaitlistEntry.objects.filter(pk__in=[tied_first.pk, tied_second.pk]).update(created_at=frozen_now)
+
+    promote_waitlist(event)
+
+    # In the order promoted, which is the order of the reservations' pks.
+    assert [reservation.user for reservation in held_reservations(event)] == [joined_first.user, tied_first.user]
+    assert list(WaitlistEntry.objects.all()) == [tied_second]
+
+
+def test_promotion_skips_a_user_who_got_a_seat_since_the_count_and_gives_the_next_entry_the_seat_after(
+    monkeypatch: pytest.MonkeyPatch,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    queued: list[tuple[str, tuple[int, ...]]],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    # The reservation admin doesn't lock the event, so it can reserve for someone on the waitlist after the count.
+    event = make_event(capacity=2, status=PUBLISHED)
+    raced = make_waitlist_entry(event=event)
+    second = make_waitlist_entry(event=event)
+    third = make_waitlist_entry(event=event)
+    real_delete = WaitlistEntry.delete
+
+    def delete(self: WaitlistEntry, *args: Any, **kwargs: Any) -> Any:
+        result = real_delete(self, *args, **kwargs)
+        # Just after the entry is taken and before its reservation is inserted, outside the insert's own savepoint, as
+        # another transaction's committed row would be.
+        if self.user_id == raced.user_id:
+            make_reservation(event=event, user=raced.user)
+        return result
+
+    monkeypatch.setattr(WaitlistEntry, 'delete', delete)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        promote_waitlist(event)
+
+    # Their seat is the reservation made behind promote_waitlist()'s back, so the second seat goes to the next entry,
+    # and no one is emailed for the first.
+    assert [reservation.user for reservation in held_reservations(event)] == [raced.user, second.user]
+    assert list(WaitlistEntry.objects.all()) == [third]
+    assert Reservation.objects.active().filter(event=event).count() == event.capacity
+    [promoted_second] = Reservation.objects.filter(event=event, user=second.user)
+    assert queued == [(send_waitlist_promoted_email.name, (promoted_second.pk,))]
+
+
+def test_error_queueing_a_promotion_email_is_logged_and_the_promotions_still_count(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    make_event: MakeEvent,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    event = make_event(capacity=3, status=PUBLISHED)
+    for _ in range(3):
+        make_waitlist_entry(event=event)
+    attempts: list[int] = []
+
+    def fail(args: tuple[int], kwargs: dict[str, object]) -> None:
+        attempts.append(args[0])
+        raise ConnectionError('broker is down')
+
+    # What delay() calls.
+    monkeypatch.setattr(send_waitlist_promoted_email, 'apply_async', fail)
+
+    # The promotions have committed by then, so they still count.
+    with django_capture_on_commit_callbacks(execute=True):
+        promote_waitlist(event)
+
+    first, second, third = held_reservations(event)
+    assert not WaitlistEntry.objects.exists()
+    # It stops at the first error, as every call would wait out the broker, on the request of whoever freed the seat,
+    # and logs the reservations it left, in one line.
+    assert attempts == [first.pk]
+    [error] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert error.getMessage() == (
+        f'Could not queue {send_waitlist_promoted_email.name} with {(first.pk,)}, '
+        f'so not queueing it for these reservations either: {[second.pk, third.pk]}.'
+    )
+    assert error.name == 'events.services'
+    assert error.exc_info is not None
+    assert isinstance(error.exc_info[1], ConnectionError)
+
+
+def test_promotion_queues_its_emails_only_once_the_transaction_commits(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    queued: list[tuple[str, tuple[int, ...]]],
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    make_waitlist_entry(event=one_seat_event)
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        promote_waitlist(one_seat_event)
+        assert queued == []
+
+    assert len(callbacks) == 1
+    assert queued == []
+
+
+def test_promotion_rolled_back_by_the_caller_changes_nothing_and_emails_nobody(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    entry = make_waitlist_entry(event=one_seat_event)
+
+    with django_capture_on_commit_callbacks(execute=True), pytest.raises(RuntimeError), transaction.atomic():
+        promote_waitlist(one_seat_event)
+        raise RuntimeError
+
+    assert not Reservation.objects.exists()
+    assert list(WaitlistEntry.objects.all()) == [entry]
+    assert mailoutbox == []
+
+
+def test_promotion_with_nobody_waiting_does_nothing(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    one_seat_event: Event,
+) -> None:
+    with django_capture_on_commit_callbacks() as callbacks:
+        promote_waitlist(one_seat_event)
+
+    assert not Reservation.objects.exists()
+    assert callbacks == []
+
+
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_promotion_without_a_free_seat_does_nothing(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+    status: str,
+) -> None:
+    seat = make_reservation(event=one_seat_event, status=status)
+    entry = make_waitlist_entry(event=one_seat_event)
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        promote_waitlist(one_seat_event)
+
+    assert list(Reservation.objects.all()) == [seat]
+    assert list(WaitlistEntry.objects.all()) == [entry]
+    assert callbacks == []
+
+
+def test_a_hold_past_its_expires_at_still_takes_its_seat_from_the_waitlist(
+    frozen_now: datetime,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    # Until it's marked expired, which is what frees the seat (see confirm(), cancel() and the expiry job).
+    hold = make_reservation(event=one_seat_event, expires_at=frozen_now - timedelta(minutes=1))
+    entry = make_waitlist_entry(event=one_seat_event)
+
+    promote_waitlist(one_seat_event)
+
+    assert list(Reservation.objects.all()) == [hold]
+    assert list(WaitlistEntry.objects.all()) == [entry]
+
+
+@pytest.mark.parametrize('status', [HELD, CONFIRMED])
+def test_entries_of_users_who_already_have_a_seat_are_removed_without_taking_one(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_user: MakeUser,
+    make_waitlist_entry: MakeWaitlistEntry,
+    status: str,
+) -> None:
+    # Such as from a reservation made in the admin, which doesn't take the user off the waitlist.
+    event = make_event(capacity=2, status=PUBLISHED)
+    seated = make_user()
+    seat = make_reservation(event=event, user=seated, status=status)
+    make_waitlist_entry(event=event, user=seated)
+    behind = make_waitlist_entry(event=event)
+
+    promote_waitlist(event)
+
+    assert not WaitlistEntry.objects.exists()
+    # The seat they have is their only one, and the free seat went to the next in line.
+    assert [(r.user, r.status) for r in Reservation.objects.order_by('pk')] == [(seated, status), (behind.user, HELD)]
+    assert Reservation.objects.get(user=seated) == seat
+
+
+def test_entries_of_users_who_already_have_a_seat_are_removed_when_no_seat_is_free(
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    seat = make_reservation(event=one_seat_event, status=CONFIRMED)
+    make_waitlist_entry(event=one_seat_event, user=seat.user)
+    behind = make_waitlist_entry(event=one_seat_event)
+
+    promote_waitlist(one_seat_event)
+
+    # Left, they'd count ahead of everyone behind them in the positions the event page shows.
+    assert list(WaitlistEntry.objects.all()) == [behind]
+    assert list(Reservation.objects.all()) == [seat]
+
+
+@pytest.mark.parametrize('status', [RESERVATION_CANCELLED, EXPIRED])
+def test_a_user_whose_earlier_reservation_ended_can_still_be_promoted(
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+    status: str,
+) -> None:
+    before = make_reservation(event=one_seat_event, status=status)
+    make_waitlist_entry(event=one_seat_event, user=before.user)
+
+    promote_waitlist(one_seat_event)
+
+    [promoted] = held_reservations(one_seat_event)
+    assert promoted.user == before.user
+    assert not WaitlistEntry.objects.exists()
+
+
+def test_promoting_twice_never_overbooks_or_promotes_twice(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    queued: list[tuple[str, tuple[int, ...]]],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    event = make_event(capacity=2, status=PUBLISHED)
+    make_reservation(event=event, status=CONFIRMED)
+    first = make_waitlist_entry(event=event)
+    waiting = [make_waitlist_entry(event=event), make_waitlist_entry(event=event)]
+
+    with django_capture_on_commit_callbacks(execute=True):
+        promote_waitlist(event)
+        promote_waitlist(event)
+
+    [promoted] = held_reservations(event)
+    assert promoted.user == first.user
+    assert Reservation.objects.active().filter(event=event).count() == event.capacity
+    assert list(WaitlistEntry.objects.all()) == waiting
+    assert queued == [(send_waitlist_promoted_email.name, (promoted.pk,))]
+
+
+def test_a_promoted_user_who_cancels_gives_the_seat_to_the_next_in_line(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    queued: list[tuple[str, tuple[int, ...]]],
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    seat = make_reservation(event=one_seat_event, status=CONFIRMED)
+    first = make_waitlist_entry(event=one_seat_event)
+    second = make_waitlist_entry(event=one_seat_event)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        cancel(seat)
+        # The first user turns the seat down, and the next in line gets it.
+        [promoted] = held_reservations(one_seat_event)
+        cancel(promoted)
+
+    [seat_of_second] = held_reservations(one_seat_event)
+    assert (promoted.user, seat_of_second.user) == (first.user, second.user)
+    assert not WaitlistEntry.objects.exists()
+    assert len(queued) == 2
+
+
+@pytest.mark.parametrize(
+    ('status', 'starts_in'),
+    [
+        (DRAFT, timedelta(days=1)),
+        (CANCELLED, timedelta(days=1)),
+        (PUBLISHED, timedelta(0)),
+        (PUBLISHED, -timedelta(hours=1)),
+        (PUBLISHED, -timedelta(hours=3)),
+    ],
+    ids=['draft', 'cancelled', 'starting-now', 'under-way', 'ended'],
+)
+def test_promotion_leaves_events_that_are_not_published_and_upcoming_alone(
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    frozen_now: datetime,
+    make_event: MakeEvent,
+    make_waitlist_entry: MakeWaitlistEntry,
+    status: str,
+    starts_in: timedelta,
+) -> None:
+    # A hold on an event that has started could never be confirmed. This is also how an expiry job that runs after the
+    # start leaves such an event.
+    event = make_event(capacity=1, status=status, starts_at=frozen_now + starts_in)
+    entry = make_waitlist_entry(event=event)
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        promote_waitlist(event)
+
+    assert not Reservation.objects.exists()
+    assert list(WaitlistEntry.objects.all()) == [entry]
+    assert callbacks == []
+
+
+@pytest.mark.parametrize(
+    ('change', 'promoted'),
+    [({'capacity': 2}, 1), ({'status': CANCELLED}, 0)],
+    ids=['capacity-raised', 'cancelled'],
+)
+def test_promotion_goes_by_the_stored_event(
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+    change: dict[str, Any],
+    promoted: int,
+) -> None:
+    # Changed since the instance was read, such as by its organizer.
+    make_reservation(event=one_seat_event, status=CONFIRMED)
+    make_waitlist_entry(event=one_seat_event)
+    Event.objects.filter(pk=one_seat_event.pk).update(**change)
+
+    promote_waitlist(one_seat_event)
+
+    assert len(held_reservations(one_seat_event)) == promoted
+
+
+def test_promotion_of_a_deleted_event_raises_does_not_exist(one_seat_event: Event) -> None:
+    Event.objects.filter(pk=one_seat_event.pk).delete()
+
+    with pytest.raises(Event.DoesNotExist):
+        promote_waitlist(one_seat_event)
+
+
+def test_promotion_locks_the_event_before_counting_its_seats_and_locks_the_entry_it_takes(
+    make_waitlist_entry: MakeWaitlistEntry,
+    one_seat_event: Event,
+) -> None:
+    # As reserve() locks the event, so no one takes the seat in between, and the entry, so a user leaving the waitlist
+    # (which doesn't lock the event) isn't given a seat after they left.
+    make_waitlist_entry(event=one_seat_event)
+
+    with CaptureQueriesContext(connection) as queries:
+        promote_waitlist(one_seat_event)
+
+    reads = lock_reads(queries)
+    assert reads[0] == 'events_event FOR UPDATE'
+    assert reads.index('events_reservation') < reads.index('events_waitlistentry FOR UPDATE')

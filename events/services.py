@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from accounts.models import User
 
-from .emails import send_event_cancelled_email, send_reservation_confirmed_email
+from .emails import send_event_cancelled_email, send_reservation_confirmed_email, send_waitlist_promoted_email
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import violates
 from .models.reservation import ACTIVE_UNIQUE_CONSTRAINT, ReservationStatus
@@ -61,6 +61,31 @@ def _queue_cancellation_emails_on_commit(event_id: int, user_ids: Sequence[int])
                 return
 
     if user_ids:
+        transaction.on_commit(queue)
+
+
+def _queue_promotion_emails_on_commit(reservation_ids: Sequence[int]) -> None:
+    """Queue send_waitlist_promoted_email for each reservation on commit, as _queue_on_commit() does.
+
+    Stops at the first error and logs the reservations not queued, in one line, and the error, for the reason
+    _queue_cancellation_emails_on_commit() does: a capacity raised by hundreds would otherwise hold the request, which
+    has already committed, past the web server's timeout while the broker is down.
+    """
+
+    def queue() -> None:
+        for index, reservation_id in enumerate(reservation_ids):
+            try:
+                send_waitlist_promoted_email.delay(reservation_id)
+            except Exception:
+                logger.exception(
+                    'Could not queue %s with %s, so not queueing it for these reservations either: %s.',
+                    send_waitlist_promoted_email.name,
+                    (reservation_id,),
+                    list(reservation_ids[index + 1 :]),
+                )
+                return
+
+    if reservation_ids:
         transaction.on_commit(queue)
 
 
@@ -191,9 +216,9 @@ def reserve(user: User, event: Event) -> Reservation:
     published and hasn't started, EventFull if every seat is held or confirmed, and AlreadyReserved if the user has a
     held or confirmed reservation for it, even when it's full. Raises Event.DoesNotExist if the event has been deleted.
 
-    The hold ends when the event starts if that's sooner: from then on it can't be confirmed (see confirm()), so a
-    longer one would count down past the point it could be used. A hold past its expires_at still takes its seat until
-    it's marked expired. A user on the event's waitlist leaves it once they have the seat, in the same transaction.
+    The hold ends when the event starts if that's sooner (see _hold_expires_at()). A hold past its expires_at still
+    takes its seat until it's marked expired. A user on the event's waitlist leaves it once they have the seat, in the
+    same transaction.
     """
     with transaction.atomic():
         locked = Event.objects.select_for_update().get(pk=event.pk)
@@ -212,7 +237,7 @@ def reserve(user: User, event: Event) -> Reservation:
                 event=locked,
                 user=user,
                 status=Reservation.Status.HELD,
-                expires_at=min(now + timedelta(minutes=settings.SEAT_HOLD_MINUTES), locked.starts_at),
+                expires_at=_hold_expires_at(locked, now),
             )
         except IntegrityError as exc:
             if violates(exc, ACTIVE_UNIQUE_CONSTRAINT):
@@ -287,11 +312,70 @@ def cancel(reservation: Reservation) -> None:
 
 
 def promote_waitlist(event: Event) -> None:
-    """Give the event's free seats to its waitlist. A no-op until waitlist promotion exists.
+    """Give the event's free seats to its waitlist, earliest entry first, and once that has committed, email each user.
 
-    Called in the transaction that freed a seat, after the change and with the event locked, so the seat can go to the
-    waitlist before anyone else can reserve it.
+    Each entry taken is deleted and becomes a held reservation for SEAT_HOLD_MINUTES, as reserve() makes it, and the
+    email (see send_waitlist_promoted_email()) says so. Goes by the stored event row, locked until the transaction
+    ends, as reserve() does, so a seat can't be reserved by someone else between being freed and given to the waitlist.
+    Call it in the transaction that freed the seat, after the change, so that the two commit or roll back together.
+    Raises Event.DoesNotExist if the event has been deleted.
+
+    Entries of users who already have a held or confirmed reservation, such as one made in the admin, are removed
+    without taking a seat. It does nothing unless the event is published and hasn't started, as reserve() has it: a hold
+    on one that has started could never be confirmed (see confirm()). The waitlist stays as it is then.
+
+    Idempotent: it takes only seats that are free and entries that are there, so a second call, once the first has taken
+    them, does nothing.
     """
+    with transaction.atomic():
+        locked = Event.objects.select_for_update().get(pk=event.pk)
+        now = timezone.now()
+        if locked.status != Event.Status.PUBLISHED or locked.starts_at <= now:
+            return
+        active = Reservation.objects.active().filter(event=locked)
+        # So the entries left are all of users without a seat, and each can be given one. Not a guarantee: the
+        # reservation admin doesn't lock the event, so it can add one for a user on the waitlist before the loop reaches
+        # them (see the except below).
+        WaitlistEntry.objects.filter(event=locked, user__in=active.values('user')).delete()
+        free_seats = locked.capacity - active.count()
+        promoted: list[int] = []
+        while free_seats > 0:
+            # Ordered here, not left to the model's Meta.ordering, so the earliest entry is what this reads.
+            # Locked too, so a user leaving the waitlist now (see leave_waitlist(), which doesn't lock the event) waits
+            # for this transaction, rather than being given a seat after they left.
+            entry = WaitlistEntry.objects.filter(event=locked).order_by('created_at', 'pk').select_for_update().first()
+            if entry is None:
+                break
+            entry.delete()
+            try:
+                # A savepoint, so the failed insert doesn't leave the whole transaction, and the caller's cancel or
+                # confirm with it, unusable.
+                with transaction.atomic():
+                    reservation = Reservation.objects.create(
+                        event=locked,
+                        user_id=entry.user_id,
+                        status=Reservation.Status.HELD,
+                        expires_at=_hold_expires_at(locked, now),
+                    )
+            except IntegrityError as exc:
+                if not violates(exc, ACTIVE_UNIQUE_CONSTRAINT):
+                    raise
+                # The user got a seat from a reservation added since the count, which takes the seat this one would
+                # have. They're off the waitlist now and need no email, so the next entry is looked at.
+                free_seats -= 1
+                continue
+            promoted.append(reservation.pk)
+            free_seats -= 1
+        _queue_promotion_emails_on_commit(promoted)
+
+
+def _hold_expires_at(event: Event, now: datetime) -> datetime:
+    """When a hold made at the time given ends: SEAT_HOLD_MINUTES later, or when the event starts if that's sooner.
+
+    From the start on a hold can't be confirmed (see confirm()), so a longer one would count down past the point it
+    could be used.
+    """
+    return min(now + timedelta(minutes=settings.SEAT_HOLD_MINUTES), event.starts_at)
 
 
 def _lock(reservation: Reservation) -> Event:

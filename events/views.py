@@ -45,6 +45,7 @@ from .services import (
     is_reservation_cancellable,
     join_waitlist,
     leave_waitlist,
+    promote_waitlist,
     publish_event,
     reserve,
 )
@@ -191,6 +192,15 @@ class EventUpdateView(EventOwnerRequiredMixin, SuccessMessageMixin[EventForm], U
     def get_object(self, queryset: QuerySet[Event] | None = None) -> Event:
         # The access check has already looked it up.
         return self.event
+
+    def form_valid(self, form: EventForm) -> HttpResponse:
+        # Validating the form has already put the posted values on the event, so the stored capacity is in initial.
+        capacity_raised = form.cleaned_data['capacity'] > form.initial['capacity']
+        response = super().form_valid(form)
+        if capacity_raised:
+            # In the view's transaction (see dispatch()), so the seats it added and their holds are saved together.
+            promote_waitlist(self.event)
+        return response
 
     def get_success_url(self) -> str:
         return reverse('events:event_edit', args=[self.event.slug])

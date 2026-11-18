@@ -279,6 +279,59 @@ def test_event_with_more_reservations_than_fit_in_one_post_can_be_saved(
     assert event.status == Event.Status.PUBLISHED
 
 
+def test_raising_an_events_capacity_in_the_admin_gives_the_new_seat_to_the_waitlist(
+    admin_client: Client,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    mailoutbox: list[EmailMessage],
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+) -> None:
+    event = make_event(capacity=1, starts_at=FIXED_START, status=PUBLISHED)
+    make_reservation(event=event, status=Status.CONFIRMED)
+    first = make_waitlist_entry(event=event)
+    second = make_waitlist_entry(event=event)
+    data = change_form_data(admin_client, event, capacity=2)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        response = admin_client.post(event_change_url(event), data)
+
+    assert response.status_code == 302
+    event.refresh_from_db()
+    assert event.capacity == 2
+    [hold] = event.reservations.filter(status=Status.HELD)
+    assert hold.user == first.user
+    assert list(WaitlistEntry.objects.all()) == [second]
+    [message] = mailoutbox
+    assert message.to == [first.user.email]
+
+
+@pytest.mark.parametrize('capacity', [3, 2], ids=['unchanged', 'lowered'])
+def test_a_change_in_the_admin_that_does_not_raise_the_capacity_leaves_the_waitlist_alone(
+    admin_client: Client,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    capacity: int,
+) -> None:
+    # A free seat and a waitlist at once don't come from bookings, but from the admin, say.
+    event = make_event(capacity=3, starts_at=FIXED_START, status=PUBLISHED)
+    seat = make_reservation(event=event, status=Status.CONFIRMED)
+    entry = make_waitlist_entry(event=event)
+    data = change_form_data(admin_client, event, title='New Title', capacity=capacity)
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        response = admin_client.post(event_change_url(event), data)
+
+    assert response.status_code == 302
+    event.refresh_from_db()
+    assert (event.title, event.capacity) == ('New Title', capacity)
+    assert list(Reservation.objects.all()) == [seat]
+    assert list(WaitlistEntry.objects.all()) == [entry]
+    assert callbacks == []
+
+
 def test_reservation_changelist_filters_by_status_and_event(
     admin_client: Client,
     make_event: MakeEvent,

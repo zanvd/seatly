@@ -18,7 +18,7 @@ from django_stubs_ext import WithAnnotations
 
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EventQuerySet, SeatsLeft
-from .services import cancel_event, count_cancellation_emails, is_cancellable
+from .services import cancel_event, count_cancellation_emails, is_cancellable, promote_waitlist
 
 # Not under the django logger: with DEBUG off and no LOGGING setting, Django's own loggers drop errors, while Python
 # still prints this one's to stderr.
@@ -100,6 +100,14 @@ class EventAdmin(admin.ModelAdmin[Event]):
         # The base class types it as a plain QuerySet; Event's manager returns an EventQuerySet.
         qs = cast('EventQuerySet[Event]', super().get_queryset(request))
         return qs.with_seats_left()
+
+    def save_model(self, request: HttpRequest, obj: Event, form: forms.ModelForm[Event], change: bool) -> None:
+        # Read before saving: validating the form has already put the posted values on the event.
+        capacity_raised = change and form.cleaned_data['capacity'] > form.initial['capacity']
+        super().save_model(request, obj, form, change)
+        if capacity_raised:
+            # The change form saves in a transaction, so the seats it added and their holds are saved together.
+            promote_waitlist(obj)
 
     @admin.display(description='Seats left', ordering='seats_left')
     def seats_left(self, event: WithAnnotations[Event, SeatsLeft]) -> int:
