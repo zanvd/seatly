@@ -134,6 +134,31 @@ MAILERS = {
     },
 }
 
+# Where the site is served, for the links in emails, which have no request to build them from.
+SITE_URL: str = env.str('SITE_URL')
+
+
+def _is_site_url(url: str) -> bool:
+    """Whether the URL is an http(s) one with a host, which a path can follow, and nothing a link can't carry."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        url == url.strip()
+        and parts.scheme in ('http', 'https')
+        and bool(parts.hostname)
+        and not (parts.username or parts.password or parts.query or parts.fragment)
+    )
+
+
+if not _is_site_url(SITE_URL):
+    raise ImproperlyConfigured(
+        'SITE_URL must be an http:// or https:// URL with a host, and no credentials, query or fragment, '
+        'such as http://localhost:8000'
+    )
+
 # Celery
 # https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html
 

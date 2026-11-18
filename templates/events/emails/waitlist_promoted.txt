@@ -1,0 +1,12 @@
+{# Plain text, so nothing is HTML-escaped. #}{% autoescape off %}Hi {{ user.username }},
+
+Good news: a seat has opened up at {{ event.title }}, on {{ event.starts_at|date:'D j M Y, H:i T' }} at {{ event.venue }}, and you're next on the waitlist.
+
+We're holding it for you until {{ reservation.expires_at|date:'D j M Y, H:i T' }}. To keep it, confirm it on the event's page before then:
+
+{{ event_url }}
+
+If you don't confirm in time, the seat goes to the next person on the waitlist.
+
+The Seatly team
+{% endautoescape %}

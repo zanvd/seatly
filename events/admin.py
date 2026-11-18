@@ -20,7 +20,8 @@ from .models import Event, Reservation, WaitlistEntry
 from .models.event import EventQuerySet, SeatsLeft
 from .services import cancel_event, count_cancellation_emails, is_cancellable
 
-# Not under the django logger, as in services.py: Python prints its errors to stderr even with no LOGGING setting.
+# Not under the django logger: with DEBUG off and no LOGGING setting, Django's own loggers drop errors, while Python
+# still prints this one's to stderr.
 logger = logging.getLogger(__name__)
 
 INLINE_RESERVATIONS: Final = 50

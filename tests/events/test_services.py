@@ -1,20 +1,22 @@
 import logging
 import pickle
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from datetime import datetime, timedelta
-from smtplib import SMTPServerDisconnected
 from typing import Any
 
 import pytest
 from django.core.mail import EmailMessage
-from django.core.mail.backends import locmem
 from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.utils import dateformat, timezone
 from pytest_django import DjangoCaptureOnCommitCallbacks, Settings
 
-from accounts.models import User
 from events import services
+from events.emails import (
+    send_event_cancelled_email,
+    send_reservation_confirmed_email,
+    send_waitlist_promoted_email,
+)
 from events.models import Event, Reservation, WaitlistEntry
 from events.services import (
     AlreadyReserved,
@@ -56,6 +58,19 @@ def event(make_event: MakeEvent) -> Event:
 
 def recipients(outbox: list[EmailMessage]) -> list[list[str]]:
     return sorted(message.to for message in outbox)
+
+
+@pytest.fixture
+def queued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[int, ...]]]:
+    """Record each email task queued, as (task name, arguments), instead of running it."""
+    calls: list[tuple[str, tuple[int, ...]]] = []
+    for task in (send_event_cancelled_email, send_reservation_confirmed_email, send_waitlist_promoted_email):
+
+        def record(*args: int, name: str = task.name) -> None:
+            calls.append((name, args))
+
+        monkeypatch.setattr(task, 'delay', record)
+    return calls
 
 
 def stored_status(reservation: Reservation) -> str:
@@ -262,7 +277,7 @@ def test_cancellation_email(
     assert message.subject == 'Cancelled: Jazz Night'
     assert message.to == ['casey@example.com']
     assert message.from_email == settings.DEFAULT_FROM_EMAIL
-    starts_at = dateformat.format(timezone.localtime(event.starts_at), 'D j M Y, H:i')
+    starts_at = dateformat.format(timezone.localtime(event.starts_at), 'D j M Y, H:i T')
     assert message.body == (
         'Hi casey,\n'
         '\n'
@@ -474,96 +489,31 @@ def test_cancel_event_locks_the_event_before_reading_anything_else(
     assert first_read.endswith(' FOR UPDATE')
 
 
-@pytest.fixture
-def mail_log(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record the default mailer's opens, closes and sends, and act as an SMTP connection would.
-
-    Each send needs an open connection, and a message to an address ending in @broken.example breaks it.
-    """
-    log: list[str] = []
-    is_open = False
-
-    def open_(self: locmem.EmailBackend) -> bool:
-        nonlocal is_open
-        if is_open:
-            return False
-        is_open = True
-        log.append('open')
-        return True
-
-    def close(self: locmem.EmailBackend) -> None:
-        nonlocal is_open
-        if is_open:
-            log.append('close')
-        is_open = False
-
-    def send_messages(self: locmem.EmailBackend, messages: Sequence[EmailMessage]) -> int:
-        assert is_open
-        for message in messages:
-            [address] = message.to
-            if address.endswith('@broken.example'):
-                raise SMTPServerDisconnected('Connection unexpectedly closed')
-            log.append(f'send {address}')
-        return len(messages)
-
-    monkeypatch.setattr(locmem.EmailBackend, 'open', open_)
-    monkeypatch.setattr(locmem.EmailBackend, 'close', close)
-    monkeypatch.setattr(locmem.EmailBackend, 'send_messages', send_messages)
-    return log
-
-
-def test_failed_email_is_logged_and_the_rest_still_go_out(
+def test_cancel_event_queues_one_task_per_attendee_with_ids(
     django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
-    caplog: pytest.LogCaptureFixture,
-    mail_log: list[str],
+    queued: list[tuple[str, tuple[int, ...]]],
     make_user: MakeUser,
     make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
     event: Event,
 ) -> None:
-    # Emailed in pk order, so the last one comes after the failure.
-    first, broken, last = make_user(), make_user(email='sam@broken.example'), make_user()
-    for user in (first, broken, last):
-        make_reservation(event=event, user=user)
-
-    with django_capture_on_commit_callbacks(execute=True):
-        assert cancel_event(event) is True
-
-    assert [entry for entry in mail_log if entry.startswith('send')] == [f'send {first.email}', f'send {last.email}']
-    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    # Not a django logger, which drops errors with DEBUG off and no LOGGING setting.
-    assert record.name == 'events.services'
-    # The pk says whom to email again.
-    assert record.getMessage() == f'Could not email user {broken.pk} that event {event.pk} is cancelled.'
-    assert record.exc_info is not None
-    assert isinstance(record.exc_info[1], SMTPServerDisconnected)
-
-
-def test_emails_share_a_connection_that_is_reopened_after_a_failure(
-    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
-    mail_log: list[str],
-    make_user: MakeUser,
-    make_reservation: MakeReservation,
-    event: Event,
-) -> None:
-    first, second, broken, last = make_user(), make_user(), make_user(email='sam@broken.example'), make_user()
-    for user in (first, second, broken, last):
-        make_reservation(event=event, user=user)
+    held, waitlisted, both = make_user(), make_user(), make_user()
+    make_reservation(event=event, user=held)
+    make_waitlist_entry(event=event, user=waitlisted)
+    make_reservation(event=event, user=both, status=CONFIRMED)
+    make_waitlist_entry(event=event, user=both)
 
     with django_capture_on_commit_callbacks(execute=True):
         cancel_event(event)
 
-    assert mail_log == [
-        'open',
-        f'send {first.email}',
-        f'send {second.email}',
-        'close',
-        'open',
-        f'send {last.email}',
-        'close',
+    assert queued == [
+        (send_event_cancelled_email.name, (event.pk, held.pk)),
+        (send_event_cancelled_email.name, (event.pk, waitlisted.pk)),
+        (send_event_cancelled_email.name, (event.pk, both.pk)),
     ]
 
 
-def test_error_in_the_email_callback_is_logged_without_listing_attendees(
+def test_error_queueing_a_cancellation_email_is_logged_and_the_cancel_still_counts(
     django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -571,23 +521,36 @@ def test_error_in_the_email_callback_is_logged_without_listing_attendees(
     make_reservation: MakeReservation,
     event: Event,
 ) -> None:
-    make_reservation(event=event, user=make_user(username='casey'))
+    first, second, third = make_user(), make_user(), make_user()
+    make_reservation(event=event, user=first)
+    make_reservation(event=event, user=second)
+    make_reservation(event=event, user=third)
+    attempts: list[int] = []
 
-    def fail(event: Event, attendees: list[User]) -> None:
-        raise RuntimeError('no mailer configured')
+    def fail(args: tuple[int, int], kwargs: dict[str, object]) -> None:
+        attempts.append(args[1])
+        raise ConnectionError('broker is down')
 
-    monkeypatch.setattr(services, 'send_cancelled_emails', fail)
+    # What delay() calls.
+    monkeypatch.setattr(send_event_cancelled_email, 'apply_async', fail)
 
     # The cancel has committed by then, so it still counts.
     with django_capture_on_commit_callbacks(execute=True):
         assert cancel_event(event) is True
 
     assert Event.objects.get(pk=event.pk).status == CANCELLED
-    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert record.getMessage() == (
-        'Error calling cancel_event.<locals>.send_emails in on_commit() (no mailer configured).'
+    # It stops at the first error, as every call would wait out the broker, on the organizer's request, and logs the
+    # users it left, in one line.
+    assert attempts == [first.pk]
+    [error] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert error.getMessage() == (
+        f'Could not queue {send_event_cancelled_email.name} with {(event.pk, first.pk)}, '
+        f'so not queueing it for these users either: {[second.pk, third.pk]}.'
     )
-    assert 'casey' not in caplog.text
+    # Not a django logger, which drops errors with DEBUG off and no LOGGING setting.
+    assert error.name == 'events.services'
+    assert error.exc_info is not None
+    assert isinstance(error.exc_info[1], ConnectionError)
 
 
 # Reservations
@@ -961,7 +924,7 @@ def test_confirmation_email(
     assert message.subject == 'Seat confirmed: Jazz Night'
     assert message.to == ['casey@example.com']
     assert message.from_email == settings.DEFAULT_FROM_EMAIL
-    starts_at = dateformat.format(timezone.localtime(event.starts_at), 'D j M Y, H:i')
+    starts_at = dateformat.format(timezone.localtime(event.starts_at), 'D j M Y, H:i T')
     assert message.body == (
         'Hi casey,\n'
         '\n'
@@ -1025,35 +988,21 @@ def test_confirm_that_fails_queues_no_email(
     assert callbacks == []
 
 
-def test_failed_confirmation_email_is_logged_and_the_seat_stays_confirmed(
+def test_confirm_queues_the_email_task_with_the_reservation_id(
     django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    make_user: MakeUser,
+    queued: list[tuple[str, tuple[int, ...]]],
     make_reservation: MakeReservation,
     event: Event,
 ) -> None:
-    def disconnect(self: locmem.EmailBackend, messages: Sequence[EmailMessage]) -> int:
-        raise SMTPServerDisconnected('Connection unexpectedly closed')
-
-    monkeypatch.setattr(locmem.EmailBackend, 'send_messages', disconnect)
-    user = make_user()
-    reservation = make_reservation(event=event, user=user)
+    reservation = make_reservation(event=event)
 
     with django_capture_on_commit_callbacks(execute=True):
         confirm(reservation)
 
-    assert stored_status(reservation) == CONFIRMED
-    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    # Not a django logger, which drops errors with DEBUG off and no LOGGING setting.
-    assert record.name == 'events.services'
-    # The pks say whom to email again, and about what.
-    assert record.getMessage() == f'Could not email user {user.pk} that their seat at event {event.pk} is confirmed.'
-    assert record.exc_info is not None
-    assert isinstance(record.exc_info[1], SMTPServerDisconnected)
+    assert queued == [(send_reservation_confirmed_email.name, (reservation.pk,))]
 
 
-def test_error_in_the_confirmation_email_callback_is_logged_without_naming_the_user(
+def test_error_queueing_the_confirmation_email_is_logged_and_the_seat_stays_confirmed(
     django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1063,10 +1012,11 @@ def test_error_in_the_confirmation_email_callback_is_logged_without_naming_the_u
 ) -> None:
     reservation = make_reservation(event=event, user=make_user(username='casey'))
 
-    def fail(event: Event, user: User) -> None:
-        raise RuntimeError('no mailer configured')
+    def fail(args: tuple[int], kwargs: dict[str, object]) -> None:
+        raise ConnectionError('broker is down')
 
-    monkeypatch.setattr(services, 'send_confirmed_email', fail)
+    # What delay() calls.
+    monkeypatch.setattr(send_reservation_confirmed_email, 'apply_async', fail)
 
     # The confirmation has committed by then, so it still counts.
     with django_capture_on_commit_callbacks(execute=True):
@@ -1074,7 +1024,12 @@ def test_error_in_the_confirmation_email_callback_is_logged_without_naming_the_u
 
     assert stored_status(reservation) == CONFIRMED
     [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert record.getMessage() == 'Error calling confirm.<locals>.send_email in on_commit() (no mailer configured).'
+    # The task and the id say what to queue again.
+    assert record.getMessage() == f'Could not queue {send_reservation_confirmed_email.name} with {(reservation.pk,)}.'
+    # Not a django logger, which drops errors with DEBUG off and no LOGGING setting.
+    assert record.name == 'events.services'
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], ConnectionError)
     assert 'casey' not in caplog.text
 
 

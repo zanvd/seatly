@@ -1,6 +1,6 @@
 {# Plain text, so nothing is HTML-escaped. #}{% autoescape off %}Hi {{ user.username }},
 
-Your seat at {{ event.title }}, on {{ event.starts_at|date:'D j M Y, H:i' }} at {{ event.venue }}, is confirmed.
+Your seat at {{ event.title }}, on {{ event.starts_at|date:'D j M Y, H:i T' }} at {{ event.venue }}, is confirmed.
 
 If you can't make it after all, please cancel your reservation on the event's page, so someone else can have the seat.
 

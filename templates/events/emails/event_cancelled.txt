@@ -1,6 +1,6 @@
 {# Plain text, so nothing is HTML-escaped. #}{% autoescape off %}Hi {{ user.username }},
 
-{{ event.title }}, on {{ event.starts_at|date:'D j M Y, H:i' }} at {{ event.venue }}, has been cancelled by its organizer.
+{{ event.title }}, on {{ event.starts_at|date:'D j M Y, H:i T' }} at {{ event.venue }}, has been cancelled by its organizer.
 
 Any reservation or waitlist spot you had for it is cancelled too, so there's nothing you need to do.
 

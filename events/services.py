@@ -1,19 +1,17 @@
 import logging
-from collections.abc import Collection, Mapping
-from contextlib import suppress
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Final
 
+from celery import Task
 from django.conf import settings
-from django.core.mail import EmailMessage, mailers
-from django.core.mail.backends.base import BaseEmailBackend
 from django.db import IntegrityError, transaction
 from django.db.models import Q, QuerySet
-from django.template.loader import render_to_string
 from django.utils import timezone
 
 from accounts.models import User
 
+from .emails import send_event_cancelled_email, send_reservation_confirmed_email
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import violates
 from .models.reservation import ACTIVE_UNIQUE_CONSTRAINT, ReservationStatus
@@ -22,8 +20,47 @@ from .models.reservation import ACTIVE_UNIQUE_CONSTRAINT, ReservationStatus
 # still prints this one's to stderr.
 logger = logging.getLogger(__name__)
 
-CANCELLED_EMAIL_TEMPLATE = 'events/emails/event_cancelled.txt'
-CONFIRMED_EMAIL_TEMPLATE = 'events/emails/reservation_confirmed.txt'
+
+def _queue_on_commit(task: Task[..., None], *args: int) -> None:
+    """Queue the task, called with the ids given, once the current transaction commits, so a rollback sends nothing.
+
+    Outside a transaction, it's queued at once. An error queueing it, such as a broker that's down, is logged rather
+    than raised: whatever the caller changed has committed by then, and raised, it would turn the user's request into a
+    500 page. The log line names the task and the ids, so it's the record of what to queue again.
+    """
+
+    def queue() -> None:
+        try:
+            task.delay(*args)
+        except Exception:
+            logger.exception('Could not queue %s with %s.', task.name, args)
+
+    transaction.on_commit(queue)
+
+
+def _queue_cancellation_emails_on_commit(event_id: int, user_ids: Sequence[int]) -> None:
+    """Queue send_event_cancelled_email for each user, once the current transaction commits, as _queue_on_commit() does.
+
+    Stops at the first error and logs the users not queued, in one line, and the error. Queueing runs on the request's
+    thread, and a broker that's down makes every call wait out its connection attempts: for a large event, going on
+    would hold the organizer's request past the web server's timeout, after the cancel had already committed.
+    """
+
+    def queue() -> None:
+        for index, user_id in enumerate(user_ids):
+            try:
+                send_event_cancelled_email.delay(event_id, user_id)
+            except Exception:
+                logger.exception(
+                    'Could not queue %s with %s, so not queueing it for these users either: %s.',
+                    send_event_cancelled_email.name,
+                    (event_id, user_id),
+                    list(user_ids[index + 1 :]),
+                )
+                return
+
+    if user_ids:
+        transaction.on_commit(queue)
 
 
 def publish_event(event: Event) -> bool:
@@ -74,8 +111,10 @@ def cancel_event(event: Event) -> bool:
     """Cancel the event if is_cancellable(), going by the stored row, and return whether it did.
 
     In one transaction, the event's status becomes cancelled, each held or confirmed reservation is cancelled and the
-    waitlist is emptied. Once that commits, each affected attendee (see affected_attendees()) gets one email, even
-    with both a reservation and a waitlist spot. The event passed in is refreshed from the stored row either way.
+    waitlist is emptied. Once that commits, an email task is queued for each affected attendee (see
+    affected_attendees()), so each gets one email, even with both a reservation and a waitlist spot. If queueing fails,
+    it stops there and logs the attendees left (see _queue_cancellation_emails_on_commit()). The event passed in is
+    refreshed from the stored row either way.
     Raises Event.DoesNotExist if the event has been deleted.
 
     The event's row stays locked until the transaction ends, so whatever creates reservations or waitlist entries must
@@ -90,59 +129,8 @@ def cancel_event(event: Event) -> bool:
         WaitlistEntry.objects.filter(event=event).delete()
         event.status = Event.Status.CANCELLED
         event.save(update_fields=['status', 'updated_at'])
-        if attendees:
-            # A named function rather than a partial: a callback that raises is logged by its __qualname__, and a
-            # partial has none, so the log line would list every attendee.
-            def send_emails() -> None:
-                send_cancelled_emails(event, attendees)
-
-            # Robust: the cancel has committed by then, so an error is logged rather than raised. Raised, it would turn
-            # the organizer's cancel into a 500 page. send_cancelled_emails() handles mail errors itself; this is for
-            # anything else.
-            transaction.on_commit(send_emails, robust=True)
+        _queue_cancellation_emails_on_commit(event.pk, [user.pk for user in attendees])
     return True
-
-
-def send_cancelled_emails(event: Event, attendees: list[User]) -> None:
-    """Email each attendee that the event is cancelled, one message each.
-
-    Each message is sent on its own, so a refused address or a dropped connection loses only the message it hits: the
-    rest are still sent, and the error is logged with the attendee's pk, as a record of whom to email again. The
-    messages share one connection to the mail server, which is reopened after a failure.
-
-    Sent synchronously for now: the Celery tasks for emails move it to the background.
-    """
-    subject = _email_subject('Cancelled', event)
-    mailer = mailers.default
-    try:
-        for user in attendees:
-            try:
-                body = render_to_string(CANCELLED_EMAIL_TEMPLATE, {'event': event, 'user': user})
-                # Opens the connection the first time, and again after a failure closed it. send_messages() leaves an
-                # open connection open: it closes only one it opened itself.
-                mailer.open()
-                mailer.send_messages([EmailMessage(subject=subject, body=body, to=[user.email])])
-            except Exception:
-                # Any error, not only the mail server's: one attendee's failure mustn't cost the others their email.
-                logger.exception('Could not email user %s that event %s is cancelled.', user.pk, event.pk)
-                # So the next message gets a new connection, in case this one broke.
-                _close_quietly(mailer)
-    finally:
-        _close_quietly(mailer)
-
-
-def _email_subject(prefix: str, event: Event) -> str:
-    """'<prefix>: <event title>', on one line.
-
-    Django rejects a newline in a header, and nothing stops a title from having one.
-    """
-    return ' '.join(f'{prefix}: {event.title}'.splitlines())
-
-
-def _close_quietly(mailer: BaseEmailBackend) -> None:
-    # Closing a broken connection can raise, and there's nothing left to do about it.
-    with suppress(Exception):
-        mailer.close()
 
 
 # Reservations
@@ -245,37 +233,10 @@ def confirm(reservation: Reservation) -> None:
         expired = _expire_if_due(reservation, event, now)
         if not expired:
             _move(reservation, Reservation.Status.CONFIRMED, confirmed_at=now)
-            user = reservation.user
-
-            # A named function rather than a partial: a callback that raises is logged by its __qualname__, and a
-            # partial has none, so the log line would name the user.
-            def send_email() -> None:
-                send_confirmed_email(event, user)
-
-            # Robust: the confirmation has committed by then, so an error is logged rather than raised. Raised, it would
-            # turn the user's confirmation into a 500 page. send_confirmed_email() handles mail errors itself; this is
-            # for anything else.
-            transaction.on_commit(send_email, robust=True)
+            _queue_on_commit(send_reservation_confirmed_email, reservation.pk)
     # Outside the block: raised inside it, the exception would roll the expiry back.
     if expired:
         raise HoldExpired(f'The hold on reservation {reservation.pk} has expired.')
-
-
-def send_confirmed_email(event: Event, user: User) -> None:
-    """Email the user that their seat at the event is confirmed.
-
-    An error is logged with the user's and event's pks rather than raised, as a record of whom to email again: the
-    confirmation has committed by then.
-
-    Sent synchronously for now: the Celery tasks for emails move it to the background.
-    """
-    try:
-        body = render_to_string(CONFIRMED_EMAIL_TEMPLATE, {'event': event, 'user': user})
-        message = EmailMessage(subject=_email_subject('Seat confirmed', event), body=body, to=[user.email])
-        # Opens a connection and closes it again, even when sending fails.
-        mailers.default.send_messages([message])
-    except Exception:
-        logger.exception('Could not email user %s that their seat at event %s is confirmed.', user.pk, event.pk)
 
 
 def is_reservation_cancellable(reservation: Reservation) -> bool:
