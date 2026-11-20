@@ -28,6 +28,7 @@ from .forms import EventFilterForm, EventForm
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
 from .permissions import EventOwnerRequiredMixin, can_edit_event, can_manage_event, can_view_event, own_or_not_draft
+from .ratelimit import rate_limit
 from .services import (
     AlreadyReserved,
     AlreadyWaitlisted,
@@ -327,8 +328,13 @@ class EventBookingView(LoginRequiredMixin, View):
 
 
 class EventReserveView(EventBookingView):
-    """Hold a seat of the event for the user, then go back to its page, which shows the hold."""
+    """Hold a seat of the event for the user, then go back to its page, which shows the hold.
 
+    At most 5 attempts a minute per user, across all events: the 6th gets a 429 page (see rate_limit()).
+    """
+
+    # On post(), not dispatch(), so LoginRequiredMixin has sent a visitor to log in first and the limit goes by a user.
+    @method_decorator(rate_limit('reserve', limit=5, period=60))
     def post(self, request: HttpRequest, slug: str) -> HttpResponse:
         # LoginRequiredMixin lets only a logged-in user through.
         user = cast('User', request.user)

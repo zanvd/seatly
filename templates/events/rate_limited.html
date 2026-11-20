@@ -1,0 +1,11 @@
+{% extends 'base.html' %}
+
+{% block title %}Slow down · Seatly{% endblock %}
+
+{% block content %}
+<header class="page-header">
+    <h1>Slow down a little</h1>
+</header>
+<p>You've tried that too many times in a short while. Please wait up to {{ period }} second{{ period|pluralize }}, then try again.</p>
+<p><a href="{% url 'events:event_list' %}">Back to the events</a></p>
+{% endblock %}
