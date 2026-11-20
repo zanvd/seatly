@@ -1,3 +1,4 @@
+import csv
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from django.conf import settings
@@ -15,6 +16,7 @@ from django.urls import reverse
 from django.utils.cache import add_never_cache_headers
 from django.utils.decorators import method_decorator
 from django.utils.functional import cached_property
+from django.utils.http import content_disposition_header
 from django.utils.translation import gettext as _
 from django.utils.translation import ngettext
 from django.views import View
@@ -24,7 +26,7 @@ from accounts.mixins import OrganizerRequiredMixin
 from accounts.models import User
 
 from .booking import get_booking, my_reservations, my_waitlist_spots, waitlist_position
-from .dashboard import dashboard_rows
+from .dashboard import ATTENDEES_CSV_HEADER, attendees_csv_rows, dashboard_rows
 from .forms import EventFilterForm, EventForm
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
@@ -587,3 +589,24 @@ class DashboardView(OrganizerRequiredMixin, TemplateView):
         # OrganizerRequiredMixin lets only a logged-in user through.
         user = cast('User', self.request.user)
         return super().get_context_data(**kwargs) | {'rows': dashboard_rows(user)}
+
+
+class EventAttendeesCsvView(EventOwnerRequiredMixin, View):
+    """Download the owner's event's confirmed attendees as a CSV attachment named after the event's slug.
+
+    Anyone else is refused as on the event's other organizer pages. It lists personal data, so the browser is told not
+    to keep a copy.
+    """
+
+    def get_event_queryset(self) -> QuerySet[Event]:
+        # Someone else's draft is a 404, as on the edit page (see own_or_not_draft()).
+        return Event.objects.filter(own_or_not_draft(self.request.user))
+
+    def get(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        response = HttpResponse(content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = content_disposition_header(True, f'{self.event.slug}.csv')
+        add_never_cache_headers(response)
+        writer = csv.writer(response)
+        writer.writerow(ATTENDEES_CSV_HEADER)
+        writer.writerows(attendees_csv_rows(self.event))
+        return response

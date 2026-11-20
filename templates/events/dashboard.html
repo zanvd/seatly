@@ -40,8 +40,7 @@
             {% if row.can_cancel %}
             <a href="{% url 'events:event_cancel' event.slug %}" aria-describedby="event-{{ event.pk }}">Cancel</a>
             {% endif %}
-            {# The export's URL is fixed by its own story (STLY-40), which adds the view: until then this link is a 404. #}
-            <a href="/dashboard/{{ event.slug }}/attendees.csv" aria-describedby="event-{{ event.pk }}">Attendee CSV</a>
+            <a href="{% url 'events:event_attendees_csv' event.slug %}" aria-describedby="event-{{ event.pk }}">Attendee CSV</a>
         </div>
     </li>
     {% endwith %}

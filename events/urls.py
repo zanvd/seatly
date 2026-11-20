@@ -18,4 +18,5 @@ urlpatterns = [
     path('reservations/<int:pk>/cancel/', views.ReservationCancelView.as_view(), name='reservation_cancel'),
     path('me/reservations/', views.MyReservationsView.as_view(), name='my_reservations'),
     path('dashboard/', views.DashboardView.as_view(), name='dashboard'),
+    path('dashboard/<slug:slug>/attendees.csv', views.EventAttendeesCsvView.as_view(), name='event_attendees_csv'),
 ]

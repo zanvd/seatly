@@ -66,7 +66,7 @@ def cancel_link(event: Event) -> str:
 
 
 def csv_link(event: Event) -> str:
-    return f'href="/dashboard/{event.slug}/attendees.csv"'
+    return f'href="{reverse("events:event_attendees_csv", args=[event.slug])}"'
 
 
 def stats(*, confirmed: int, held: int, waitlisted: int) -> str:
@@ -365,7 +365,7 @@ def test_a_published_event_links_to_edit_cancel_and_its_csv(
     assert re.findall(r'<a href="([^"]+)"[^>]*>(Edit|Cancel|Attendee CSV)</a>', html) == [
         (reverse('events:event_edit', args=[event.slug]), 'Edit'),
         (reverse('events:event_cancel', args=[event.slug]), 'Cancel'),
-        (f'/dashboard/{event.slug}/attendees.csv', 'Attendee CSV'),
+        (reverse('events:event_attendees_csv', args=[event.slug]), 'Attendee CSV'),
     ]
 
 
