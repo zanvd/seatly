@@ -10,7 +10,7 @@ from django.utils.text import slugify
 from django_stubs_ext import WithAnnotations
 from psycopg.errors import UniqueViolation
 
-from .reservation import Reservation
+from .reservation import Reservation, ReservationStatus
 
 RESERVED_SLUGS: Final = frozenset({'new'})
 
@@ -24,13 +24,19 @@ class SeatsLeft(TypedDict):
     seats_left: int
 
 
+class AttendanceCounts(TypedDict):
+    confirmed_count: int
+    held_count: int
+    waitlisted_count: int
+
+
 def violates(exc: IntegrityError, constraint_name: str) -> bool:
     """Whether the error is a violation of the unique constraint of that name."""
     cause = exc.__cause__
     return isinstance(cause, UniqueViolation) and cause.diag.constraint_name == constraint_name
 
 
-# Generic so that with_seats_left() can return the same queryset class with annotated rows.
+# Generic so that with_seats_left() and with_attendance_counts() can return the same queryset class with annotated rows.
 class EventQuerySet[M: Event = Event](models.QuerySet[M]):
     def published(self) -> Self:
         return self.filter(status=Event.Status.PUBLISHED)
@@ -57,6 +63,28 @@ class EventQuerySet[M: Event = Event](models.QuerySet[M]):
         # would get 0 instead of its capacity.
         annotated = self.annotate(seats_left=Greatest(F('capacity') - Coalesce(Subquery(active), 0), 0))
         return cast('EventQuerySet[WithAnnotations[Event, SeatsLeft]]', annotated)
+
+    def with_attendance_counts(self) -> EventQuerySet[WithAnnotations[Event, AttendanceCounts]]:
+        """Annotate confirmed_count, held_count and waitlisted_count, all in the one query.
+
+        It joins both relations, so each reservation is repeated for every waitlist entry of its event, and the other
+        way round. distinct=True counts each reservation and each entry once. An event with none of either gets 0.
+
+        This groups the query by event, which with_seats_left() avoids, so the two don't belong in one query.
+        """
+        return self.annotate(
+            confirmed_count=Count(
+                'reservations',
+                filter=Q(reservations__status=ReservationStatus.CONFIRMED),
+                distinct=True,
+            ),
+            held_count=Count(
+                'reservations',
+                filter=Q(reservations__status=ReservationStatus.HELD),
+                distinct=True,
+            ),
+            waitlisted_count=Count('waitlist_entries', distinct=True),
+        )
 
 
 class Event(models.Model):

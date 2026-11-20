@@ -8,7 +8,7 @@ from pytest_django import DjangoAssertNumQueries
 
 from events.models import Event, Reservation
 from events.models.event import SLUG_SAVE_ATTEMPTS
-from tests.factories import MakeEvent, MakeReservation, MakeUser
+from tests.factories import MakeEvent, MakeReservation, MakeUser, MakeWaitlistEntry
 from tests.helpers import violated_constraint
 
 
@@ -187,6 +187,29 @@ def test_upcoming_breaks_start_time_ties_by_pk(make_event: MakeEvent) -> None:
     for event in reversed(events):
         event.save()
     assert [e.pk for e in Event.objects.upcoming()] == [e.pk for e in events]
+
+
+def test_attendance_counts_are_counted_per_event_in_one_query(
+    make_event: MakeEvent,
+    make_reservation: MakeReservation,
+    make_waitlist_entry: MakeWaitlistEntry,
+    django_assert_num_queries: DjangoAssertNumQueries,
+) -> None:
+    busy, partial, empty = [make_event() for _ in range(3)]
+    for status in [Reservation.Status.CONFIRMED] * 2 + [Reservation.Status.HELD] * 3:
+        make_reservation(event=busy, status=status)
+    # Ignored, as are reservations of other events.
+    make_reservation(event=busy, status=Reservation.Status.CANCELLED)
+    make_reservation(event=busy, status=Reservation.Status.EXPIRED)
+    for _ in range(4):
+        make_waitlist_entry(event=busy)
+    make_waitlist_entry(event=partial)
+    with django_assert_num_queries(1):
+        events = Event.objects.with_attendance_counts()
+        counts = {e.pk: (e.confirmed_count, e.held_count, e.waitlisted_count) for e in events}
+    # busy has two kinds of reservation and a waitlist, so a join counted without distinct=True would multiply them:
+    # empty has no rows to join, so it checks they count as 0, not NULL.
+    assert counts == {busy.pk: (2, 3, 4), partial.pk: (0, 0, 1), empty.pk: (0, 0, 0)}
 
 
 def seats_left(event: Event) -> int:

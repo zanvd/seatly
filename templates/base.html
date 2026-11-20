@@ -30,7 +30,7 @@
             <li><a href="{% url 'events:my_reservations' %}">My reservations</a></li>
             {% if is_organizer %}
             <li><a href="{% url 'events:event_create' %}">New event</a></li>
-            <li><a href="/dashboard/">Dashboard</a></li>
+            <li><a href="{% url 'events:dashboard' %}">Dashboard</a></li>
             {% endif %}
             {% if user.is_staff %}
             <li><a href="{% url 'admin:index' %}">Admin</a></li>

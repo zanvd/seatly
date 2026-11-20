@@ -369,6 +369,26 @@ input[type="radio"] {
     font-weight: 600;
 }
 
+/* Dashboard: an event's counts side by side, wrapping on a narrow screen. */
+.event-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 2rem;
+    margin: 0.75rem 0 0;
+}
+
+.event-stats dt {
+    color: var(--muted);
+    font-size: 0.875rem;
+}
+
+.event-stats dd {
+    margin: 0;
+    font-size: 1.5rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
 .pagination {
     display: flex;
     flex-wrap: wrap;

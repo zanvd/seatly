@@ -1,0 +1,53 @@
+{% extends 'base.html' %}
+
+{% block title %}Dashboard · Seatly{% endblock %}
+
+{% block content %}
+<header class="page-header">
+    <h1>Dashboard</h1>
+    <p class="tagline">How your events are filling up.</p>
+</header>
+
+{% if rows %}
+<ul class="event-list">
+    {% for row in rows %}
+    {% with event=row.event %}
+    <li class="event-card">
+        <h2 id="event-{{ event.pk }}"><a href="{% url 'events:event_detail' event.slug %}">{{ event.title }}</a></h2>
+        <p class="event-meta">
+            <time datetime="{{ event.starts_at|date:'c' }}">{{ event.starts_at|date:'D j M Y, H:i' }}</time>
+            · {{ event.venue }}
+            · {{ event.get_status_display }}
+        </p>
+        <dl class="event-stats">
+            <div>
+                <dt>Confirmed</dt>
+                <dd>{{ row.confirmed }}</dd>
+            </div>
+            <div>
+                <dt>Held</dt>
+                <dd>{{ row.held }}</dd>
+            </div>
+            <div>
+                <dt>Waitlisted</dt>
+                <dd>{{ row.waitlisted }}</dd>
+            </div>
+        </dl>
+        <div class="reservation-actions">
+            {% if row.can_edit %}
+            <a href="{% url 'events:event_edit' event.slug %}" aria-describedby="event-{{ event.pk }}">Edit</a>
+            {% endif %}
+            {% if row.can_cancel %}
+            <a href="{% url 'events:event_cancel' event.slug %}" aria-describedby="event-{{ event.pk }}">Cancel</a>
+            {% endif %}
+            {# The export's URL is fixed by its own story (STLY-40), which adds the view: until then this link is a 404. #}
+            <a href="/dashboard/{{ event.slug }}/attendees.csv" aria-describedby="event-{{ event.pk }}">Attendee CSV</a>
+        </div>
+    </li>
+    {% endwith %}
+    {% endfor %}
+</ul>
+{% else %}
+<p>You haven't created any events yet. <a href="{% url 'events:event_create' %}">Create one</a>.</p>
+{% endif %}
+{% endblock %}

@@ -24,6 +24,7 @@ from accounts.mixins import OrganizerRequiredMixin
 from accounts.models import User
 
 from .booking import get_booking, my_reservations, my_waitlist_spots, waitlist_position
+from .dashboard import dashboard_rows
 from .forms import EventFilterForm, EventForm
 from .models import Event, Reservation, WaitlistEntry
 from .models.event import EDITABLE_STATUSES
@@ -571,3 +572,18 @@ class MyReservationsView(LoginRequiredMixin, TemplateView):
             # As on the event page: a copy the browser kept would start the countdown again from its old count.
             add_never_cache_headers(response)
         return response
+
+
+class DashboardView(OrganizerRequiredMixin, TemplateView):
+    """The organizer's own events, in any status, with how many seats are confirmed, held and waitlisted (see
+    dashboard_rows()).
+
+    Other organizers' events are left out by the query, so nobody sees them here.
+    """
+
+    template_name = 'events/dashboard.html'
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        # OrganizerRequiredMixin lets only a logged-in user through.
+        user = cast('User', self.request.user)
+        return super().get_context_data(**kwargs) | {'rows': dashboard_rows(user)}
