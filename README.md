@@ -47,6 +47,23 @@ The command refuses to run with `DEBUG` off, because of that shared password; `-
 
 The demo holds last 24 hours, not `SEAT_HOLD_MINUTES`, so they are still on screen when you look.
 
+## JSON API
+
+Published events that haven't started are also read-only JSON, the same ones the home page lists, soonest first and 20
+to a page:
+
+```bash
+curl http://localhost:8000/api/events/
+curl http://localhost:8000/api/events/<slug>/
+```
+
+Each event has `slug`, `title`, `description`, `venue`, `starts_at`, `ends_at`, `capacity` and `seats_left`, counted
+live. A draft, cancelled or started event is a 404.
+
+Requests are throttled, counted in Redis: 60 a minute for an anonymous client and 120 for a logged-in user, then a 429
+with `Retry-After`. Clients are told apart by address, so set `API_NUM_PROXIES` to the number of reverse proxies in
+front of the app (0 when there are none, the default). If Redis is down, requests go through uncounted.
+
 ## Development
 
 Tests run in Docker Compose, so they get the same Postgres and Redis as the app:

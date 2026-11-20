@@ -41,6 +41,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'rest_framework',
     'accounts',
     'events',
 ]
@@ -183,6 +184,37 @@ CACHES: dict[str, dict[str, Any]] = {
         # request that reads the cache until the operating system gives up.
         'OPTIONS': {'socket_connect_timeout': 1, 'socket_timeout': 1},
     },
+}
+
+# REST framework
+# https://www.django-rest-framework.org/api-guide/settings/
+
+# How many reverse proxies stand between the internet and the app, which the API's throttles need to tell clients apart.
+# With any number of them, DRF takes the client from that many X-Forwarded-For hops from the right; with 0, from the
+# connection itself and ignores the header. Left unset, DRF would trust the whole header, which a client can change
+# on every request to get a fresh count each time. 0 is right when nothing sits in front of the app, as in Docker
+# Compose here; set it to the real number behind a proxy, or every client would share the proxy's address.
+API_NUM_PROXIES: int = env.int('API_NUM_PROXIES', default=0)
+
+REST_FRAMEWORK: dict[str, Any] = {
+    # JSON only: the browsable API would need templates and static files this project doesn't ship.
+    'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
+    'DEFAULT_PARSER_CLASSES': ['rest_framework.parsers.JSONParser'],
+    # The API is public and read-only, so it needs no login, but a logged-in user is told apart for throttling.
+    'DEFAULT_AUTHENTICATION_CLASSES': ['rest_framework.authentication.SessionAuthentication'],
+    'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.AllowAny'],
+    # Counted in the default cache, which is Redis: DRF's throttles use django.core.cache.cache. They only get() and
+    # set(), which TolerantRedisCache makes a miss and a dropped write when Redis is down: the request goes through,
+    # uncounted, as rate_limit() does (see events/ratelimit.py). The count is read and then written, not incremented,
+    # so concurrent requests can miss a few: fine for reads.
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {'anon': '60/minute', 'user': '120/minute'},
+    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'PAGE_SIZE': 20,
+    'NUM_PROXIES': API_NUM_PROXIES,
 }
 
 # Celery

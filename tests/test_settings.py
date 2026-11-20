@@ -156,3 +156,25 @@ def test_site_url_accepts_an_http_url_with_a_host_and_perhaps_a_path(site_url: s
 
 def test_env_example_sets_the_site_url_to_the_local_server() -> None:
     assert 'SITE_URL=http://localhost:8000' in (BASE_DIR / '.env.example').read_text().splitlines()
+
+
+def test_the_api_is_throttled_in_the_redis_cache() -> None:
+    namespace = run_settings({})
+    caches = cast(dict[str, dict[str, Any]], namespace['CACHES'])
+    rest_framework = cast(dict[str, Any], namespace['REST_FRAMEWORK'])
+
+    assert caches['default']['BACKEND'] == 'config.cache.TolerantRedisCache'
+    assert rest_framework['DEFAULT_THROTTLE_CLASSES'] == [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ]
+    assert rest_framework['DEFAULT_THROTTLE_RATES'] == {'anon': '60/minute', 'user': '120/minute'}
+
+
+def test_the_api_trusts_no_proxy_unless_told_to() -> None:
+    assert cast(dict[str, Any], run_settings({})['REST_FRAMEWORK'])['NUM_PROXIES'] == 0
+    assert cast(dict[str, Any], run_settings({'API_NUM_PROXIES': '2'})['REST_FRAMEWORK'])['NUM_PROXIES'] == 2
+
+
+def test_env_example_lists_api_num_proxies() -> None:
+    assert 'API_NUM_PROXIES=0' in (BASE_DIR / '.env.example').read_text().splitlines()

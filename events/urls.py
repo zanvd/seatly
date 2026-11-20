@@ -1,10 +1,16 @@
-from django.urls import path
+from django.urls import include, path
+from rest_framework.routers import SimpleRouter
 
-from . import views
+from . import api, views
+
+router = SimpleRouter()
+router.register('events', api.EventViewSet, basename='event')
 
 app_name = 'events'
 
 urlpatterns = [
+    # Read-only JSON: /api/events/ and /api/events/<slug>/, named events:api:event-list and events:api:event-detail.
+    path('api/', include((router.urls, 'api'))),
     path('', views.EventListView.as_view(), name='event_list'),
     # Before the event page's pattern, which matches it too. 'new' is a reserved slug, so no event has this URL.
     path('events/new/', views.EventCreateView.as_view(), name='event_create'),
