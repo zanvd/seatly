@@ -369,6 +369,59 @@ def promote_waitlist(event: Event) -> None:
         _queue_promotion_emails_on_commit(promoted)
 
 
+def expire_overdue_holds() -> int:
+    """Mark every hold at or past its expires_at expired, give each affected event's free seats to its waitlist, and
+    return how many holds were expired. Run by the expiry job every minute.
+
+    One update, filtered as is_hold_expired() has it, so it uses the partial index on held reservations' expires_at.
+    update() returns only a count, so the affected events are read first, with the same filter and the same now. A hold
+    that reserve() or promote_waitlist() makes in between mostly expires later than now, so the update leaves it alone.
+    One made just before its event starts ends when it starts, and if this now is past that, the update expires it
+    without its event having been read. That event has started, though, so promoting it would do nothing. A hold read
+    that the update then leaves alone, such as one confirmed in between, only means a promotion that finds no free seat.
+
+    Each run also promotes the published events yet to start that have both a free seat and a waitlist: those an
+    earlier run expired holds on but didn't promote, because the promotion failed or the worker stopped first. A held
+    reservation saved in the admin between the read and the update, with an expires_at already past, is covered too:
+    the update expires it and the same run promotes its event that way, or, if nothing else was overdue, the update is
+    skipped, and the next run expires it and promotes its event. In a consistent state there are no such events, so a
+    second run still changes nothing.
+
+    The read and the update are one durable transaction, which commits before the promotions, each of which runs in
+    its own. The update locks reservations and promotion then locks their event, the reverse of the order confirm()
+    and cancel() lock in, so holding the update's locks through the promotions could deadlock with them. A caller's
+    transaction would hold them that long, so it can't be called inside one, and raises RuntimeError there. A
+    promotion that fails is logged with the event's id, and the others still run.
+
+    The update can still deadlock with cancel_event(), whose own update locks the same holds, in another order. Postgres
+    then aborts one of the two. If it's this one, nothing has changed, and the next run, a minute later, expires the
+    holds. If it's cancel_event(), the organizer sees an error page and can cancel again.
+
+    Idempotent: a second run finds no hold to expire and no event to promote, so it changes nothing.
+    """
+    now = timezone.now()
+    overdue = Reservation.objects.filter(status=Reservation.Status.HELD, expires_at__lte=now)
+    with transaction.atomic(durable=True):
+        event_ids = set(overdue.values_list('event_id', flat=True).distinct())
+        expired = overdue.update(status=Reservation.Status.EXPIRED) if event_ids else 0
+    # Read after the update, so the seats it freed count. The events with a waitlist first, and then the seats of those
+    # alone: in one query, Postgres would count the seats of every upcoming event before joining the waitlist.
+    waitlisted = set(
+        WaitlistEntry.objects.filter(event__status=Event.Status.PUBLISHED, event__starts_at__gt=now)
+        .values_list('event_id', flat=True)
+        .distinct()
+    )
+    stranded = set(
+        Event.objects.filter(pk__in=waitlisted).with_seats_left().filter(seats_left__gt=0).values_list('pk', flat=True)
+    )
+    for event in Event.objects.filter(pk__in=event_ids | stranded).order_by('pk'):
+        try:
+            promote_waitlist(event)
+        except Exception:
+            logger.exception('Could not promote the waitlist of event %s.', event.pk)
+    return expired
+
+
 def _hold_expires_at(event: Event, now: datetime) -> datetime:
     """When a hold made at the time given ends: SEAT_HOLD_MINUTES later, or when the event starts if that's sooner.
 

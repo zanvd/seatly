@@ -1,4 +1,5 @@
 import ast
+import importlib
 import inspect
 import sys
 from collections.abc import Iterator, Sequence
@@ -59,18 +60,20 @@ def local(moment: datetime) -> str:
 
 @pytest.fixture
 def forget_email_tasks(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Forget the emails and tasks modules and the email tasks, so that only events/tasks.py can bring them back.
+    """Forget the emails and tasks modules, the email tasks and the expiry task, so that only events/tasks.py can bring
+    them back.
 
-    Puts the emails module and its tasks back after the test, and forgets the tasks module again, which nothing else
-    imports.
+    Puts all of them back after the test. The original tasks module is put back, not forgotten: imported again by a
+    later test's autodiscovery, it would define a second expiry task, and Celery would warn.
     """
     monkeypatch.setattr(events, 'emails', emails)
     monkeypatch.delitem(sys.modules, 'events.emails')
     for registered in TASKS:
         monkeypatch.delitem(celery_app.tasks, registered.name)
-    sys.modules.pop('events.tasks', None)
+    importlib.import_module('events.tasks')
+    monkeypatch.delitem(sys.modules, 'events.tasks')
+    monkeypatch.delitem(celery_app.tasks, 'events.tasks.expire_holds')
     yield
-    sys.modules.pop('events.tasks', None)
 
 
 @pytest.mark.usefixtures('forget_email_tasks')

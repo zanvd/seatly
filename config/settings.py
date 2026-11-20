@@ -174,6 +174,18 @@ if _redis_parts.scheme not in ('redis', 'rediss') or not _redis_parts.hostname:
 # Celery uses database 1.
 CELERY_BROKER_URL = CELERY_RESULT_BACKEND = _redis_parts._replace(path='/1').geturl()
 
+CELERY_BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
+    'expire-holds': {
+        'task': 'events.tasks.expire_holds',
+        'schedule': 60.0,  # seconds
+        'options': {'expires': 60},
+    },
+}
+
+CELERY_TASK_ROUTES: dict[str, dict[str, str]] = {
+    'events.tasks.expire_holds': {'queue': 'expiry'},
+}
+
 # Error reports
 # https://docs.djangoproject.com/en/6.1/howto/error-reporting/#custom-error-reports
 

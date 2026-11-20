@@ -1,4 +1,4 @@
-# What web, worker and beat share: the build, the settings and the code, once db and redis are up.
+# What web, worker, expiry-worker and beat share: the build, the settings and the code, once db and redis are up.
 # Each of them builds its own image, so rebuild them together (make up, or docker compose build), not web alone.
 x-app: &app
   build: .
@@ -53,7 +53,11 @@ services:
 
   worker:
     <<: *app
-    command: [ "celery", "-A", "config", "worker", "--loglevel", "INFO" ]
+    command: [ "celery", "-A", "config", "worker", "--loglevel", "INFO", "--queues", "celery" ]
+
+  expiry-worker:
+    <<: *app
+    command: [ "celery", "-A", "config", "worker", "--loglevel", "INFO", "--queues", "expiry", "--concurrency", "1" ]
 
   beat:
     <<: *app
