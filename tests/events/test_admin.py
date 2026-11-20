@@ -21,7 +21,13 @@ from django.urls import reverse
 from django.utils import formats, timezone
 from django.utils.html import escape
 from pytest_django import DjangoCaptureOnCommitCallbacks
-from pytest_django.asserts import assertContains, assertRedirects, assertTemplateNotUsed, assertTemplateUsed
+from pytest_django.asserts import (
+    assertContains,
+    assertNotContains,
+    assertRedirects,
+    assertTemplateNotUsed,
+    assertTemplateUsed,
+)
 from pytest_django.fixtures import Settings
 
 from accounts.models import User
@@ -330,6 +336,26 @@ def test_a_change_in_the_admin_that_does_not_raise_the_capacity_leaves_the_waitl
     assert list(Reservation.objects.all()) == [seat]
     assert list(WaitlistEntry.objects.all()) == [entry]
     assert callbacks == []
+
+
+@pytest.mark.usefixtures('memory_cache')
+def test_a_change_in_the_admin_shows_up_on_the_event_page_immediately(
+    admin_client: Client,
+    make_event: MakeEvent,
+) -> None:
+    event = make_event(venue='The Blue Room', starts_at=FIXED_START, status=PUBLISHED)
+    page_url = reverse('events:event_detail', args=[event.slug])
+    visitor = Client()
+    # Reading the page caches the event's details.
+    assertContains(visitor.get(page_url), 'The Blue Room')
+    data = change_form_data(admin_client, event, venue='The Red Room')
+
+    response = admin_client.post(event_change_url(event), data)
+
+    assert response.status_code == 302
+    after = visitor.get(page_url)
+    assertContains(after, 'The Red Room')
+    assertNotContains(after, 'The Blue Room')
 
 
 def test_reservation_changelist_filters_by_status_and_event(

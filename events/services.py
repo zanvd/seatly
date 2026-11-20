@@ -97,7 +97,7 @@ def publish_event(event: Event) -> bool:
     either way. Raises Event.DoesNotExist if the event has been deleted.
     """
     published = Event.objects.filter(pk=event.pk, status=Event.Status.DRAFT).update(
-        # update() skips auto_now, and anything cached on the event is keyed on updated_at.
+        # update() skips auto_now, and the page's cached details are keyed on updated_at.
         status=Event.Status.PUBLISHED,
         updated_at=timezone.now(),
     )

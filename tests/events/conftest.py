@@ -1,11 +1,27 @@
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
+from django.core.cache import cache
 from django.utils import timezone
+from pytest_django import Settings
 
 from events.models import Event, Reservation, WaitlistEntry
 from tests.factories import MakeEvent, MakeReservation, MakeUser, MakeWaitlistEntry
+
+
+@pytest.fixture
+def memory_cache(settings: Settings) -> Iterator[None]:
+    """Cache in memory, emptied before and after the test, where the testing settings' cache keeps nothing.
+
+    For a test of what the cache holds. Cached details outlive a change that bypasses save() without setting
+    updated_at, which their key includes.
+    """
+    settings.CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
+    cache.clear()
+    yield
+    cache.clear()
 
 
 @pytest.fixture

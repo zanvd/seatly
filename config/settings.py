@@ -159,8 +159,7 @@ if not _is_site_url(SITE_URL):
         'such as http://localhost:8000'
     )
 
-# Celery
-# https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html
+# Redis
 
 REDIS_URL: str = env.str('REDIS_URL')
 
@@ -170,6 +169,24 @@ if _redis_parts.scheme not in ('redis', 'rediss') or not _redis_parts.hostname:
     raise ImproperlyConfigured(
         'REDIS_URL must be a redis:// or rediss:// URL with a host, such as redis://redis:6379/0'
     )
+
+# Cache
+# https://docs.djangoproject.com/en/6.1/topics/cache/#redis
+
+CACHES: dict[str, dict[str, Any]] = {
+    'default': {
+        # Django's RedisCache, except that a Redis that is down reads as an empty cache instead of a 500 page.
+        'BACKEND': 'config.cache.TolerantRedisCache',
+        # Database 0, whatever database REDIS_URL names: Celery uses database 1.
+        'LOCATION': _redis_parts._replace(path='/0').geturl(),
+        # Seconds. Without them a Redis that doesn't answer, rather than refusing the connection, would hold every
+        # request that reads the cache until the operating system gives up.
+        'OPTIONS': {'socket_connect_timeout': 1, 'socket_timeout': 1},
+    },
+}
+
+# Celery
+# https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html
 
 # Celery uses database 1.
 CELERY_BROKER_URL = CELERY_RESULT_BACKEND = _redis_parts._replace(path='/1').geturl()

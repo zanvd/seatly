@@ -38,8 +38,8 @@ class Booking:
     It changes with every reservation and differs per user, so it must stay outside any cache. Seats left and capacity
     come from a query of their own, never from annotations on the event, so caching the event's lookup or its details
     can't freeze the count. Everything else comes from the event passed in: its status and times decide whether the
-    event is cancelled, past or a draft. That event must therefore be current, for example by keying any cache of it
-    on updated_at.
+    event is cancelled, past or a draft. That event must therefore be current: the page reads it from the database on
+    every request, and caches only its details (see events/cache.py), which the booking doesn't depend on.
     """
 
     # Both None where a count means nothing: cancelled and past events. Capacity is read in the same query as the

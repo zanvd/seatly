@@ -8,6 +8,8 @@ from pytest_django import Settings
     'name',
     [
         'REDIS_URL',
+        # Its LOCATION is the Redis URL.
+        'CACHES',
         'CELERY_BROKER_URL',
         'CELERY_RESULT_BACKEND',
         # Still what Django hides.

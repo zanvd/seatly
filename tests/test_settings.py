@@ -1,11 +1,13 @@
 import os
 import runpy
 from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 import pytest
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from django.utils.module_loading import import_string
 
 BASE_DIR = Path(settings.BASE_DIR)
 
@@ -25,6 +27,50 @@ def test_seat_hold_minutes_comes_from_the_environment() -> None:
 
 def test_env_example_holds_seats_for_10_minutes() -> None:
     assert 'SEAT_HOLD_MINUTES=10' in (BASE_DIR / '.env.example').read_text().splitlines()
+
+
+def test_redis_url_comes_from_the_environment() -> None:
+    namespace = run_settings({'REDIS_URL': 'redis://cache.example.com:6379/0'})
+
+    assert namespace['REDIS_URL'] == 'redis://cache.example.com:6379/0'
+
+
+def test_env_example_lists_redis_url() -> None:
+    assert 'REDIS_URL=redis://redis:6379/0' in (BASE_DIR / '.env.example').read_text().splitlines()
+
+
+@pytest.mark.parametrize(
+    ('redis_url', 'cache_url'),
+    [
+        ('redis://redis:6379/0', 'redis://redis:6379/0'),
+        ('redis://redis:6379', 'redis://redis:6379/0'),
+        ('rediss://:p%40ss@cache.example.com:6380/5', 'rediss://:p%40ss@cache.example.com:6380/0'),
+    ],
+)
+def test_default_cache_is_database_0_of_redis_url(redis_url: str, cache_url: str) -> None:
+    # Not the testing settings, which cache nothing.
+    namespace = run_settings({'REDIS_URL': redis_url})
+
+    assert namespace['CACHES'] == {
+        'default': {
+            'BACKEND': 'config.cache.TolerantRedisCache',
+            'LOCATION': cache_url,
+            'OPTIONS': {'socket_connect_timeout': 1, 'socket_timeout': 1},
+        },
+    }
+
+
+def test_default_cache_connects_to_database_0_with_1_second_timeouts() -> None:
+    # The backend as Django builds it from the setting, so that a LOCATION or OPTIONS it reads differently than the
+    # test above expects fails here. Building the connection pool doesn't connect, so this needs no Redis.
+    caches = cast(dict[str, dict[str, Any]], run_settings({'REDIS_URL': 'redis://redis:6379/3'})['CACHES'])
+    config = caches['default']
+    backend = import_string(config['BACKEND'])(config['LOCATION'], config)
+
+    for write in (True, False):
+        kwargs = backend._cache._get_connection_pool(write).connection_kwargs
+        assert (kwargs['host'], kwargs['db']) == ('redis', 0)
+        assert (kwargs['socket_connect_timeout'], kwargs['socket_timeout']) == (1, 1)
 
 
 @pytest.mark.parametrize(

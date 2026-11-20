@@ -1,5 +1,5 @@
 {% extends 'base.html' %}
-{% load static %}
+{% load cache static %}
 
 {% block title %}{{ event.title }} · Seatly{% endblock %}
 
@@ -11,7 +11,11 @@
 
 {% block content %}
 <article class="event">
+    {# What the event's own row holds, for 60 seconds, keyed on updated_at so a save shows at once (events/cache.py). #}
+    {# Everything below depends on seats or on who is looking, so it is rendered on every request. #}
+    {% cache 60 event_details event.pk event.updated_at.timestamp %}
     {% include 'events/_event_details.html' %}
+    {% endcache %}
     {% include 'events/_event_booking.html' %}
     {% include 'events/_event_manage.html' %}
 </article>

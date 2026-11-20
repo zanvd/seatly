@@ -578,6 +578,7 @@ dependencies = [
     { name = "django-environ" },
     { name = "django-stubs-ext" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "redis" },
 ]
 
 [package.dev-dependencies]
@@ -598,6 +599,7 @@ requires-dist = [
     { name = "django-environ", specifier = ">=0.14.0" },
     { name = "django-stubs-ext", specifier = ">=6.1.2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.8" },
+    { name = "redis", specifier = ">=8.1.0" },
 ]
 
 [package.metadata.requires-dev]
