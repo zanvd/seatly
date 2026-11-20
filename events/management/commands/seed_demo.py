@@ -126,7 +126,8 @@ DEMO_EVENTS: Final = (
 class Command(BaseCommand):
     help = (
         'Create demo organizers, attendees and events covering every state the UI shows. '
-        'Safe to run again: whatever exists is left as it is.'
+        'Safe to run again: users and events that exist are left as they are, '
+        'except that the organizers are put back in the organizers group.'
     )
 
     def add_arguments(self, parser: CommandParser) -> None:
