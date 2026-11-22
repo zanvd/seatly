@@ -23,6 +23,7 @@ urlpatterns = [
     path('events/<slug:slug>/waitlist/', views.EventWaitlistView.as_view(), name='event_waitlist'),
     path('reservations/<int:pk>/confirm/', views.ReservationConfirmView.as_view(), name='reservation_confirm'),
     path('reservations/<int:pk>/cancel/', views.ReservationCancelView.as_view(), name='reservation_cancel'),
+    path('reservations/<int:pk>/calendar.ics', views.ReservationCalendarView.as_view(), name='reservation_calendar'),
     path('me/reservations/', views.MyReservationsView.as_view(), name='my_reservations'),
     path('dashboard/', views.DashboardView.as_view(), name='dashboard'),
     path('dashboard/<slug:slug>/attendees.csv', views.EventAttendeesCsvView.as_view(), name='event_attendees_csv'),

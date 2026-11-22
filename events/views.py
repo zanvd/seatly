@@ -27,6 +27,7 @@ from accounts.mixins import OrganizerRequiredMixin
 from accounts.models import User
 
 from .booking import get_booking, my_reservations, my_waitlist_spots, waitlist_position
+from .calendar import ICS_CONTENT_TYPE, reservation_ics
 from .dashboard import ATTENDEES_CSV_HEADER, attendees_csv_rows, dashboard_rows
 from .forms import EventFilterForm, EventForm
 from .models import Event, Reservation, WaitlistEntry
@@ -584,6 +585,25 @@ class ReservationCancelView(OwnReservationView):
         else:
             messages.success(request, 'Reservation cancelled.')
         return redirect(self.back_url(event))
+
+
+class ReservationCalendarView(OwnReservationView):
+    """Download the user's confirmed reservation as an .ics calendar file.
+
+    Anyone else's reservation, one that isn't confirmed and one for a cancelled event are a 404, the same as a missing
+    one.
+    """
+
+    http_method_names = ['get']
+
+    def get(self, request: HttpRequest, pk: int) -> HttpResponse:
+        reservation = self.get_reservation(pk)
+        if reservation.status != Reservation.Status.CONFIRMED or reservation.event.status == Event.Status.CANCELLED:
+            raise reservation_not_found()
+        response = HttpResponse(reservation_ics(reservation), content_type=ICS_CONTENT_TYPE)
+        response['Content-Disposition'] = content_disposition_header(True, f'{reservation.event.slug}.ics')
+        add_never_cache_headers(response)
+        return response
 
 
 class MyReservationsView(LoginRequiredMixin, TemplateView):

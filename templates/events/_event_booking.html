@@ -23,6 +23,7 @@
     {% with reservation=booking.reservation expires_at=booking.reservation.expires_at %}
     {% if reservation.status == 'confirmed' %}
     <p>Your seat is confirmed.</p>
+    <p><a href="{% url 'events:reservation_calendar' reservation.pk %}">Add to calendar</a></p>
     {% elif booking.hold_expired %}
     <p>Your hold on a seat expired at <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'H:i' }}</time>.</p>
     {% else %}

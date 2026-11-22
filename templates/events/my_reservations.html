@@ -44,6 +44,9 @@
             <p>Your hold on this seat expired on <time datetime="{{ expires_at|date:'c' }}">{{ expires_at|date:'D j M Y, H:i' }}</time>.</p>
             {% endif %}
             {% endwith %}
+            {% if row.status == 'confirmed' %}
+            <p><a href="{% url 'events:reservation_calendar' reservation.pk %}" aria-describedby="reservation-{{ reservation.pk }}">Add to calendar</a></p>
+            {% endif %}
             {% if row.can_confirm or row.can_cancel %}
             {# back brings the user back to this page afterwards, rather than to the event's. #}
             <div class="reservation-actions">
