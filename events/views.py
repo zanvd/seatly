@@ -79,7 +79,7 @@ class EventListView(ListView[Event]):
             # Only a null character in the search gets here; Postgres would reject it as a query parameter.
             return events.none()
         if q := self.filter_form.cleaned_data['q']:
-            events = events.filter(Q(title__icontains=q) | Q(description__icontains=q))
+            events = events.search(q)
         if self.filter_form.cleaned_data['has_seats']:
             events = events.filter(seats_left__gt=0)
         return events

@@ -2,6 +2,8 @@ from collections.abc import Collection
 from typing import Any, Final, Self, TypedDict, cast
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
 from django.db import IntegrityError, models, transaction
 from django.db.models import Count, F, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce, Greatest
@@ -18,6 +20,14 @@ SLUG_MAX_LENGTH: Final = 160
 SLUG_BASE_MAX_LENGTH: Final = 150  # leaves room for a '-<counter>' suffix
 SLUG_CONSTRAINT: Final = 'event_slug_unique'
 SLUG_SAVE_ATTEMPTS: Final = 5
+
+SEARCH_CONFIG: Final = 'english'
+# Also the expression behind the GIN index: the index is only used when a query's vector is written the same way.
+SEARCH_VECTOR: Final = SearchVector('title', weight='A', config=SEARCH_CONFIG) + SearchVector(
+    'description',
+    weight='B',
+    config=SEARCH_CONFIG,
+)
 
 
 class SeatsLeft(TypedDict):
@@ -38,6 +48,18 @@ def violates(exc: IntegrityError, constraint_name: str) -> bool:
 
 # Generic so that with_seats_left() and with_attendance_counts() can return the same queryset class with annotated rows.
 class EventQuerySet[M: Event = Event](models.QuerySet[M]):
+    def search(self, text: str) -> Self:
+        """Events matching the text in their title or description, best match first (a title match counts more).
+        Ties stay in the queryset's own order, then by pk so pages are stable.
+        Call it after upcoming() and other ordering: a later order_by() replaces the rank order."""
+        query = SearchQuery(text, config=SEARCH_CONFIG, search_type='websearch')
+        return (
+            # Matching with @@ (the vector lookup) is what lets Postgres use the GIN index; the rank only orders.
+            self.alias(search_vector=SEARCH_VECTOR, search_rank=SearchRank(SEARCH_VECTOR, query))
+            .filter(search_vector=query)
+            .order_by('-search_rank', *self.query.order_by, 'pk')
+        )
+
     def published(self) -> Self:
         return self.filter(status=Event.Status.PUBLISHED)
 
@@ -129,6 +151,7 @@ class Event(models.Model):
         ]
         indexes = [
             models.Index(fields=['status', 'starts_at'], name='event_status_starts_at_idx'),
+            GinIndex(SEARCH_VECTOR, name='event_search_vector_idx'),
         ]
 
     def __str__(self) -> str:

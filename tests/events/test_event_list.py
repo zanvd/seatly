@@ -185,6 +185,63 @@ def test_search_matches_title_or_description_ignoring_case(client: Client, make_
     assert listed(client, q='  SLAM ') == ['Poetry Slam']
 
 
+def test_search_ranks_best_match_first_and_title_beats_description(client: Client, make_published: MakeEvent) -> None:
+    make_published(title='Rock Show', description='A jazz jam after the set.', starts_at=in_days(1))
+    make_published(title='Jazz Night', description='Live music.', starts_at=in_days(2))
+    make_published(title='Jazz Jazz Jazz', description='Jazz all night.', starts_at=in_days(3))
+
+    assert listed(client, q='jazz') == ['Jazz Jazz Jazz', 'Jazz Night', 'Rock Show']
+
+
+def test_search_matches_word_forms_and_ignores_unrelated_words(client: Client, make_published: MakeEvent) -> None:
+    make_published(title='Dancing Evening', starts_at=in_days(1))
+    make_published(title='Opera Gala', starts_at=in_days(2))
+
+    assert listed(client, q='dance') == ['Dancing Evening']
+    assert listed(client, q='the') == []
+
+
+def test_search_supports_phrases_and_exclusions(client: Client, make_published: MakeEvent) -> None:
+    make_published(title='Blue Jazz Night', starts_at=in_days(1))
+    make_published(title='Jazz Blue Night', starts_at=in_days(2))
+    make_published(title='Rock Night', starts_at=in_days(3))
+
+    assert listed(client, q='"blue jazz"') == ['Blue Jazz Night']
+    assert listed(client, q='night -jazz') == ['Rock Night']
+    assert listed(client, q='blue or rock') == ['Blue Jazz Night', 'Jazz Blue Night', 'Rock Night']
+
+
+def test_search_ties_break_by_start_time(client: Client, make_published: MakeEvent) -> None:
+    make_published(title='Jazz B', starts_at=in_days(2))
+    make_published(title='Jazz A', starts_at=in_days(1))
+
+    assert listed(client, q='jazz') == ['Jazz A', 'Jazz B']
+
+
+def test_search_ranks_before_has_seats_filter_applies(
+    client: Client,
+    make_published: MakeEvent,
+    make_reservation: MakeReservation,
+) -> None:
+    full = make_published(title='Jazz Jazz', capacity=1, starts_at=in_days(1))
+    fill(full, make_reservation, 1)
+    make_published(title='Rock', description='jazz', starts_at=in_days(2))
+    make_published(title='Jazz', starts_at=in_days(3))
+
+    assert listed(client, q='jazz', has_seats='on') == ['Jazz', 'Rock']
+
+
+def test_search_orders_by_rank_before_the_existing_order() -> None:
+    order_by = str(Event.objects.published().upcoming().search('jazz').query).partition('ORDER BY')[2]
+
+    assert order_by.index('ts_rank') < order_by.index('starts_at') < order_by.index('"id"')
+
+
+def test_search_matches_with_the_index_operator() -> None:
+    # A rank filter can't use the GIN index; only a match with @@ can.
+    assert ' @@ ' in str(Event.objects.search('jazz').query)
+
+
 def test_search_never_shows_hidden_events(client: Client, make_published: MakeEvent) -> None:
     make_published(title='Jazz Draft', status=Event.Status.DRAFT)
     make_published(title='Jazz Gone', starts_at=in_days(-2))
