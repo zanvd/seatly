@@ -1,0 +1,32 @@
+# The production setup: gunicorn, the prod image (runtime dependencies only, static files collected into it) and
+# DEBUG off, with WhiteNoise serving the static files. Use it on top of compose.yaml:
+#
+#   docker compose -f compose.yaml -f compose.prod.yaml up --build -d
+#
+# It reads the same .env, so set SECRET_KEY, ALLOWED_HOSTS and SITE_URL there for a real deployment. DEBUG is forced
+# off below, whatever .env says.
+x-prod: &prod
+  build:
+    context: .
+    target: prod
+  # The code is in the image, not mounted from the host.
+  volumes: !reset []
+  environment:
+    DEBUG: "False"
+
+services:
+  web:
+    <<: *prod
+    command:
+      - sh
+      - -c
+      - python manage.py migrate --noinput && exec gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3
+
+  worker:
+    <<: *prod
+
+  expiry-worker:
+    <<: *prod
+
+  beat:
+    <<: *prod

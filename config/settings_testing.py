@@ -9,3 +9,9 @@ CELERY_TASK_EAGER_PROPAGATES = True
 # Cache nothing, so no test needs Redis and none sees what another cached. A test of the cache asks for the
 # memory_cache fixture (tests/events/conftest.py).
 CACHES = {'default': {'BACKEND': 'django.core.cache.backends.dummy.DummyCache'}}
+
+# Tests don't run collectstatic, so keep the manifest storage out of them, whatever DEBUG is.
+STORAGES = {
+    **STORAGES,  # noqa: F405
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+}

@@ -86,6 +86,19 @@ runs the first two.
 
 Two more targets: `make migr-gen ARGS="events --name add_x"` makes a migration, and `make migr-run` applies migrations.
 
+## Production setup
+
+`compose.prod.yaml` is an override for `compose.yaml` that runs `web` under gunicorn, with `DEBUG` off, from an image
+that holds the code and only the runtime dependencies (no pytest, mypy or ruff). The static files, the brand assets and
+the web manifest are collected when the image is built and served by WhiteNoise.
+
+```bash
+docker compose -f compose.yaml -f compose.prod.yaml up --build -d
+```
+
+It reads the same `.env`: set a real `SECRET_KEY`, `ALLOWED_HOSTS` and `SITE_URL` there first. `make up` stays on the
+development setup. It doesn't set up HTTPS: put a TLS-terminating proxy in front of it.
+
 ## Watching a hold expire
 
 A new reservation holds its seat for `SEAT_HOLD_MINUTES` (10 by default). To see a hold run out without waiting, set it

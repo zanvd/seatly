@@ -13,3 +13,6 @@ wheels/
 
 # IDE configuration
 .idea
+
+# collectstatic output
+/staticfiles/

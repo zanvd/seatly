@@ -12,3 +12,9 @@
 build
 dist
 *.egg-info
+
+# Not needed to run the app. The dev setup mounts the code over /app anyway.
+tests
+.github
+.githooks
+staticfiles
