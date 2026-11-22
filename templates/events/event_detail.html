@@ -4,6 +4,9 @@
 {% block title %}{{ event.title }} · Seatly{% endblock %}
 
 {% block head %}
+{% if booking.seats_left is not None %}
+<script src="{% static 'js/seats.js' %}" defer></script>
+{% endif %}
 {% if booking.hold_seconds_left %}
 <script src="{% static 'js/countdown.js' %}" defer></script>
 {% endif %}

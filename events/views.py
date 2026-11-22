@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_not_required
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.auth.models import AnonymousUser
 from django.contrib.auth.views import redirect_to_login
 from django.contrib.messages.views import SuccessMessageMixin
 from django.core.paginator import Page, Paginator
@@ -102,12 +103,11 @@ class EventListView(ListView[Event]):
         return super().get_context_data(**kwargs) | {'filter_form': self.filter_form}
 
 
-@method_decorator(login_not_required, name='dispatch')
-class EventDetailView(DetailView[Event]):
-    """An event's page. A draft is only for its owner; anyone else gets the same 404 as for a missing event."""
+class VisibleEventDetailView(DetailView[Event]):
+    """Looks an event up by its slug for an event's page and its fragments: a draft is only for its owner, and anyone
+    else gets the same 404 as for a missing event."""
 
     model = Event
-    template_name = 'events/event_detail.html'
 
     def get_queryset(self) -> QuerySet[Event]:
         # Other people's drafts are left out by the query, not refused after it. A hidden draft and a missing slug then
@@ -125,6 +125,13 @@ class EventDetailView(DetailView[Event]):
             # Only the owner gets here, after leaving the organizers group; it's their own draft, so nothing leaks.
             raise event_not_found()
         return event
+
+
+@method_decorator(login_not_required, name='dispatch')
+class EventDetailView(VisibleEventDetailView):
+    """An event's page."""
+
+    template_name = 'events/event_detail.html'
 
     def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -149,6 +156,32 @@ class EventDetailView(DetailView[Event]):
             # The countdown starts from the seconds left when the page was rendered. A copy the browser kept, such as
             # the one it shows on Back, would start it again from there, so it must fetch the page again instead.
             add_never_cache_headers(response)
+        return response
+
+
+@method_decorator(login_not_required, name='dispatch')
+class EventSeatsView(VisibleEventDetailView):
+    """The seats-left line of an event's page, as a fragment the page polls to keep it current (static/js/seats.js).
+
+    Visible to the same people as the page, so a draft is only for its owner. The count is the same for everyone, so
+    it's read without a user. The response is never cached, by the server or the browser: a stale count is the one
+    thing it must not give.
+    """
+
+    template_name = 'events/_event_seats.html'
+    http_method_names = ['get', 'head', 'options']
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        try:
+            booking = get_booking(self.object, AnonymousUser())
+        except Event.DoesNotExist:
+            raise event_not_found() from None
+        # Not DetailView's own context: the seats are all the fragment shows.
+        return {'event': self.object, 'booking': booking}
+
+    def render_to_response(self, context: dict[str, Any], **response_kwargs: Any) -> HttpResponse:
+        response = super().render_to_response(context, **response_kwargs)
+        add_never_cache_headers(response)
         return response
 
 

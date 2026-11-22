@@ -15,6 +15,7 @@ urlpatterns = [
     # Before the event page's pattern, which matches it too. 'new' is a reserved slug, so no event has this URL.
     path('events/new/', views.EventCreateView.as_view(), name='event_create'),
     path('events/<slug:slug>/', views.EventDetailView.as_view(), name='event_detail'),
+    path('events/<slug:slug>/seats/', views.EventSeatsView.as_view(), name='event_seats'),
     path('events/<slug:slug>/edit/', views.EventUpdateView.as_view(), name='event_edit'),
     path('events/<slug:slug>/publish/', views.EventPublishView.as_view(), name='event_publish'),
     path('events/<slug:slug>/cancel/', views.EventCancelView.as_view(), name='event_cancel'),

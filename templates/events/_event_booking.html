@@ -7,7 +7,9 @@
     {% endif %}
 
     {% if booking.seats_left is not None %}
-    <p class="event-seats">{{ booking.seats_left }} of {{ booking.capacity }} left</p>
+    <div class="event-seats-live" aria-live="polite" aria-atomic="true" data-seats-url="{% url 'events:event_seats' event.slug %}">
+        {% include 'events/_event_seats.html' %}
+    </div>
     {% endif %}
 
     {% if booking.action == 'log_in' %}
